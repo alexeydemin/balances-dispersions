@@ -97,6 +97,10 @@ balances (
   actualizado_al        timestamptz
 );
 
+closed_days (                                 -- payout days closed at 01:00
+  fecha                 date PRIMARY KEY
+);
+
 availability_totals (                         -- for saldo_pendiente
   company_id            text,
   fecha_disponibilidad  date,
@@ -134,7 +138,7 @@ dispersions (
 
 `fecha_dispersion = max(fecha_disponibilidad, last closed payout day + 1)`
 
-The last closed payout day is one value for all companies (see 5.2), so a company with nothing to pay at 01:00 is closed too.
+The last closed payout day is one value for all companies: the latest row in `closed_days` (see 5.2). So a company with nothing to pay at 01:00 is closed too.
 
 Money that is already available goes to the next payout that is not sent yet. A transaction that comes late goes to the next payout without any extra logic. In the same commit, the writer adds the amount to that dispersion row (`estado = proyectada`). This row is the projected dispersion, so it has the same delay as the balance.
 
@@ -180,25 +184,25 @@ stateDiagram-v2
    - `estado: ok`: `pagada`.
    - `estado: error`: one writer command, in one commit, only if the dispersion is still `enviada`: `fallida`, money back to `saldo_total`, transactions to the next open dispersion. The same command a second time changes nothing. No retry on the same day, because the error can be permanent (blocked account, wrong CLABE).
    - Timeout, connection error, HTTP 5xx: the result is unknown, and the money stays out of the balance. The reconciler calls `GET /payouts/{key}`. If the answer is `no_encontrado`, it sends `POST` again with the same key. The key makes a second payment impossible.
-4. **Crash at any point:** at start, the reconciler takes every dispersion in `enviada`. A frozen dispersion is never frozen again.
+4. **Crash at any point:** at start, the reconciler takes every dispersion in `enviada`. A frozen dispersion is never frozen again. A `proyectada` dispersion of a closed day that is not absorbed is processed again from step 1.
 5. **Missed run** (service down at 01:00): at start, and every minute, the scheduler checks whether the last closed day is before today and it is 01:00 or later. If so, it runs today's payout. `UNIQUE (company_id, fecha)` and the single writer prevent a double run.
 
-When a dispersion "goes to the next dispersion", its row gets `absorbida_en` = the next dispersion, and its `monto` is added to the next one. Dispersions it absorbed before move with it (their `absorbida_en` changes too), so `absorbida_en` always points to the last one. The transaction rows do not change.
+When a dispersion "goes to the next dispersion", its row gets `absorbida_en` = the next dispersion, and its `monto` is added to the next one. Links never change: if D1 went to D2 and then D2 goes to D3, the report of D3 follows the chain (D3 ← D2 ← D1), and the report of D2 still contains D1. The transaction rows do not change.
 
 ### 5.3 CSV report
 
 `GET /dispersions/{dispersion_id}/report.csv`
 
 - It streams rows from a database cursor (chunked HTTP), ordered by `seq`. Nothing is loaded fully in memory.
-- Rows: transactions with `fecha_dispersion` equal to the day of this dispersion, or to the day of a dispersion it absorbed.
+- Rows: transactions with `fecha_dispersion` equal to the day of this dispersion, or to the day of any dispersion it absorbed, directly or through a chain.
 - `monto` in the CSV has a sign: `cargo` is positive, `devolucion` and `contracargo` are negative.
 - After the freeze, the set never changes, so the sum of `monto` always equals the dispersion `monto`.
-- `?despues_de={transaction_id}` lets a client continue a download that broke, after the last row it got.
+- `?despues_de={transaction_id}` lets a client continue a download that broke, after the last row it got. Only for frozen dispersions: a `proyectada` one can still change.
 
 ## 6. Producer contract (short version)
 
 - HTTP + JSON. `POST /transactions` takes one transaction. `POST /transactions/batch` takes an ordered list.
-- Answers:
+- Answers (for `/batch`: one answer per item with its `transaction_id`, in the same order; a bad item does not stop the others):
   - `200 {"estado": "aplicada"}`
   - `200 {"estado": "rechazada", "motivo": "saldo_insuficiente"}`: a business result, not an error
   - `400`: invalid data, do not retry
