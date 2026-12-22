@@ -36,7 +36,7 @@ flowchart LR
 
 **Main idea: every change of money goes through one writer task.**
 
-- The writer keeps in memory what it needs to decide: `saldo_total` and the open dispersion of each company.
+- The writer keeps in memory what it needs to decide: `saldo_total` and the open dispersions of each company.
 - It takes commands from one channel, in order: new transaction, freeze a dispersion, give back the money of a failed dispersion.
 - It decides in memory. A refund check takes microseconds.
 - It writes the results of a batch to PostgreSQL in one database transaction: every 5 ms, or every 1,000 commands, whichever comes first.
@@ -58,7 +58,7 @@ Why no Kafka:
 - Kafka does not help with a hot company. Order per company means one partition and one consumer: the same single writer.
 - It is one more system to run and one more point of failure. The task asks for the simplest solution that meets the requirements.
 
-Kafka makes sense later, if other systems want to read the stream of transactions (see section 7).
+Kafka makes sense later, if other systems want to read the stream of transactions.
 
 ## 3. Technology
 
@@ -97,10 +97,6 @@ balances (
   actualizado_al        timestamptz
 );
 
-closed_days (                                 -- payout days closed at 01:00
-  fecha                 date PRIMARY KEY
-);
-
 availability_totals (                         -- for saldo_pendiente
   company_id            text,
   fecha_disponibilidad  date,
@@ -136,9 +132,9 @@ dispersions (
 
 **Each transaction gets its dispersion when it is written:**
 
-`fecha_dispersion = max(fecha_disponibilidad, last closed payout day + 1)`
+`fecha_dispersion = max(fecha_disponibilidad, P)`, where P is the next payout day: today if the writer decides the transaction before 01:00 Mexico City time, else tomorrow.
 
-The last closed payout day is one value for all companies: the latest row in `closed_days` (see 5.2). So a company with nothing to pay at 01:00 is closed too.
+A dispersion is due when its `fecha < P`. So a transaction never goes into a dispersion that may already be sent.
 
 Money that is already available goes to the next payout that is not sent yet. A transaction that comes late goes to the next payout without any extra logic. In the same commit, the writer adds the amount to that dispersion row (`estado = proyectada`). This row is the projected dispersion, so it has the same delay as the balance.
 
@@ -159,7 +155,7 @@ We set `fecha_dispersion` on insert, so payouts never need a mass `UPDATE` of mi
 
 ### 5.2 Payout run
 
-At 01:00 Mexico City time, the scheduler sends one `close day` command to the writer: from this moment, new transactions go to the next day. Then, for each company with a `proyectada` dispersion of today or earlier, or a `fallida` one:
+The payout run starts at 01:00 Mexico City time, and once at every start of the service. For each company, it takes the due `proyectada` dispersions and the `fallida` ones:
 
 ```mermaid
 stateDiagram-v2
@@ -175,17 +171,16 @@ stateDiagram-v2
 
 1. **Get the bank account.** Timeout and a few retries with backoff. If the answer is 404, or the API still fails: not sent this run, the reason goes to `ultimo_error`. No money was taken, nothing else changes.
 2. **Freeze**, a command to the writer:
-   - the newest `proyectada` dispersion of the company takes the older `proyectada` ones (for example, not sent yesterday because `monto` was below 0);
+   - the newest due `proyectada` dispersion of the company takes the older due ones (for example, not sent yesterday because `monto` was below 0);
    - a `fallida` dispersion is never taken: it is sent again with its own transactions;
    - checks `monto > 0` and `saldo_total − monto ≥ 0`.
 
    If the checks pass: the taken dispersions become `absorbida`, `saldo_total −= monto`, `estado = enviada`, `intentos += 1`, `idempotency_key = {dispersion_id}-{intentos}`, store the bank account, commit. Every retry of this attempt sends this stored request. Only after the commit do we call the payments API. If the checks fail: nothing changes, the reason goes to `ultimo_error`, and the next run tries again.
 3. **`POST /payouts`:**
    - `estado: ok`: `pagada`.
-   - `estado: error`: one writer command, in one commit, only if the dispersion is still `enviada`: `fallida`, money back to `saldo_total`. The same command a second time changes nothing. The next run sends the same dispersion again as a new attempt. No retry on the same day, because the error can be permanent (blocked account, wrong CLABE).
+   - `estado: error`: one writer command, in one commit, only if the dispersion is still `enviada`: `fallida`, money back to `saldo_total`. The same command a second time changes nothing. The next run sends the same dispersion again as a new attempt. There is no immediate retry, because the error can be permanent (blocked account, wrong CLABE).
    - Timeout, connection error, HTTP 5xx: the result is unknown, and the money stays out of the balance. The reconciler calls `GET /payouts/{key}`. If the answer is `no_encontrado`, it sends `POST` again with the same key. The key makes a second payment impossible.
-4. **Crash at any point:** at start, the reconciler takes every dispersion in `enviada`, and the run of the last closed day is done again for dispersions that are still `proyectada` or `fallida`.
-5. **Missed run** (service down at 01:00): at start, and every minute, the scheduler checks whether the last closed day is before today and it is 01:00 or later. If so, it runs today's payout. `UNIQUE (company_id, fecha)` and the single writer prevent a double run.
+4. **Crash or missed run:** at start, the reconciler takes every dispersion in `enviada`, and the payout run starts. A second run is safe: the writer freezes only `proyectada` and `fallida` dispersions, so a sent one is never sent again.
 
 Only a dispersion that was never sent can be taken, and only by the dispersion that is sent. It gets `absorbida_en` = that dispersion, and its `monto` is added to it. This is one level only: a sent set of transactions never changes, and nothing is taken twice. The transaction rows do not change.
 
@@ -197,8 +192,6 @@ Only a dispersion that was never sent can be taken, and only by the dispersion t
 - Rows: transactions with `fecha_dispersion` equal to the day of this dispersion, or to the day of a dispersion with `absorbida_en` = this one.
 - `monto` in the CSV has a sign: `cargo` is positive, `devolucion` and `contracargo` are negative.
 - After the freeze, the set never changes, so the sum of `monto` always equals the dispersion `monto`.
-- `?despues_de={transaction_id}` lets a client continue a download that broke, after the last row it got. Only for frozen dispersions: a `proyectada` one can still change.
-
 ## 6. Producer contract (short version)
 
 - HTTP + JSON. `POST /transactions` takes one transaction. `POST /transactions/batch` takes an ordered list.
@@ -221,7 +214,7 @@ Only a dispersion that was never sent can be taken, and only by the dispersion t
 - One company that sends the whole peak changes nothing. The writer does not care which company a command is for.
 - Storage: about 86 M rows per day, about 15–25 GB per day with indexes. Archiving old data is needed in production and is out of scope here.
 - 10× load (50,000/s): the writer still uses less than 10% of a core, with about 250 rows per commit. The limit becomes the PostgreSQL write speed. Next step: split companies by `hash(company_id)` into N writers, each with its own database or partition. A very hot company stays on one shard, which is fine: one writer can decide far more than 50,000 per second.
-- High availability: two instances. Only the one that holds a PostgreSQL advisory lock runs the writer and the scheduler. The writer holds the lock on the same database connection it writes with, and stops at once if this connection breaks, so two writers never run together. The other instance then gets the lock, loads the state and continues.
+- One instance. If it dies, it restarts and loads its state from the database; meanwhile the producer retries. A standby instance is out of scope.
 
 ## 8. Open points (to move to DECISIONS.md)
 
