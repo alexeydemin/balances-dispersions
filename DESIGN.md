@@ -114,9 +114,9 @@ dispersions (
   fecha           date   NOT NULL,            -- payout day
   monto           bigint NOT NULL,            -- signed sum, centavos
   transacciones   bigint NOT NULL,
-  estado          text   NOT NULL,            -- proyectada | enviada | pagada | fallida | omitida
-  absorbida_en    text,                       -- dispersion that received this one's transactions
-  idempotency_key text,
+  estado          text   NOT NULL,            -- proyectada | enviada | pagada | fallida | absorbida
+  absorbida_en    text,                       -- the sent dispersion that took this never-sent one
+  idempotency_key text,                       -- dispersion_id + attempt number
   cuenta_bancaria jsonb,                      -- bank account stored at freeze, used by every retry
   payout_id       text,
   intentos        int    NOT NULL DEFAULT 0,
@@ -159,42 +159,42 @@ We set `fecha_dispersion` on insert, so payouts never need a mass `UPDATE` of mi
 
 ### 5.2 Payout run
 
-At 01:00 Mexico City time, the scheduler sends one `close day` command to the writer: from this moment, new transactions go to the next day. Then, for each company with an open dispersion:
+At 01:00 Mexico City time, the scheduler sends one `close day` command to the writer: from this moment, new transactions go to the next day. Then, for each company with a `proyectada` dispersion of today or earlier, or a `fallida` one:
 
 ```mermaid
 stateDiagram-v2
   [*] --> proyectada
-  proyectada --> omitida: monto is 0 or less, or saldo_total would go below 0
-  proyectada --> fallida: no bank account, or accounts API down
+  proyectada --> proyectada: not sent this run, reason in ultimo_error
+  proyectada --> absorbida: taken by the newer dispersion that is sent
   proyectada --> enviada: freeze OK, money taken from balance
   enviada --> enviada: timeout, 5xx or en_proceso, ask again with the same key
   enviada --> pagada: payments API estado ok
   enviada --> fallida: payments API estado error, money back to balance
-  omitida --> [*]: transactions go to the next dispersion
-  fallida --> [*]: transactions go to the next dispersion
+  fallida --> enviada: next run, new attempt with a new key
 ```
 
-1. **Get the bank account.** Timeout and a few retries with backoff. If the answer is 404, or the API still fails: `fallida` with the reason (no money was taken yet). The transactions go to the next dispersion.
+1. **Get the bank account.** Timeout and a few retries with backoff. If the answer is 404, or the API still fails: not sent this run, the reason goes to `ultimo_error`. No money was taken, nothing else changes.
 2. **Freeze**, a command to the writer:
-   - adds older open dispersions (for example, after the service was down) to this one;
+   - the newest `proyectada` dispersion of the company takes the older `proyectada` ones (for example, not sent yesterday because `monto` was below 0);
+   - a `fallida` dispersion is never taken: it is sent again with its own transactions;
    - checks `monto > 0` and `saldo_total − monto ≥ 0`.
 
-   If the checks pass: `saldo_total −= monto`, `estado = enviada`, `idempotency_key = dispersion_id`, store the bank account, commit. Every retry sends this stored request. Only after the commit do we call the payments API. If they fail: `omitida`, and the transactions go to the next dispersion.
+   If the checks pass: the taken dispersions become `absorbida`, `saldo_total −= monto`, `estado = enviada`, `intentos += 1`, `idempotency_key = {dispersion_id}-{intentos}`, store the bank account, commit. Every retry of this attempt sends this stored request. Only after the commit do we call the payments API. If the checks fail: nothing changes, the reason goes to `ultimo_error`, and the next run tries again.
 3. **`POST /payouts`:**
    - `estado: ok`: `pagada`.
-   - `estado: error`: one writer command, in one commit, only if the dispersion is still `enviada`: `fallida`, money back to `saldo_total`, transactions to the next open dispersion. The same command a second time changes nothing. No retry on the same day, because the error can be permanent (blocked account, wrong CLABE).
+   - `estado: error`: one writer command, in one commit, only if the dispersion is still `enviada`: `fallida`, money back to `saldo_total`. The same command a second time changes nothing. The next run sends the same dispersion again as a new attempt. No retry on the same day, because the error can be permanent (blocked account, wrong CLABE).
    - Timeout, connection error, HTTP 5xx: the result is unknown, and the money stays out of the balance. The reconciler calls `GET /payouts/{key}`. If the answer is `no_encontrado`, it sends `POST` again with the same key. The key makes a second payment impossible.
-4. **Crash at any point:** at start, the reconciler takes every dispersion in `enviada`. A frozen dispersion is never frozen again. A `proyectada` dispersion of a closed day that is not absorbed is processed again from step 1.
+4. **Crash at any point:** at start, the reconciler takes every dispersion in `enviada`, and the run of the last closed day is done again for dispersions that are still `proyectada` or `fallida`.
 5. **Missed run** (service down at 01:00): at start, and every minute, the scheduler checks whether the last closed day is before today and it is 01:00 or later. If so, it runs today's payout. `UNIQUE (company_id, fecha)` and the single writer prevent a double run.
 
-When a dispersion "goes to the next dispersion", its row gets `absorbida_en` = the next dispersion, and its `monto` is added to the next one. Links never change: if D1 went to D2 and then D2 goes to D3, the report of D3 follows the chain (D3 ← D2 ← D1), and the report of D2 still contains D1. The transaction rows do not change.
+Only a dispersion that was never sent can be taken, and only by the dispersion that is sent. It gets `absorbida_en` = that dispersion, and its `monto` is added to it. This is one level only: a sent set of transactions never changes, and nothing is taken twice. The transaction rows do not change.
 
 ### 5.3 CSV report
 
 `GET /dispersions/{dispersion_id}/report.csv`
 
 - It streams rows from a database cursor (chunked HTTP), ordered by `seq`. Nothing is loaded fully in memory.
-- Rows: transactions with `fecha_dispersion` equal to the day of this dispersion, or to the day of any dispersion it absorbed, directly or through a chain.
+- Rows: transactions with `fecha_dispersion` equal to the day of this dispersion, or to the day of a dispersion with `absorbida_en` = this one.
 - `monto` in the CSV has a sign: `cargo` is positive, `devolucion` and `contracargo` are negative.
 - After the freeze, the set never changes, so the sum of `monto` always equals the dispersion `monto`.
 - `?despues_de={transaction_id}` lets a client continue a download that broke, after the last row it got. Only for frozen dispersions: a `proyectada` one can still change.
@@ -225,7 +225,7 @@ When a dispersion "goes to the next dispersion", its row gets `absorbida_en` = t
 
 ## 8. Open points (to move to DECISIONS.md)
 
-- A dispersion pays all available money that is not paid yet, not only the transactions of one day.
+- A payout run pays all available money that is not paid yet, not only the transactions of one day. Older not-sent dispersions are added to the newest one. A failed one is sent again on its own, so a company can get two payouts on the same day.
 - A chargeback can make the balance negative. The debt is paid from later dispersions.
 - No payout if `saldo_total` would go below 0 after it.
 - The `fecha` of a dispersion is the payout day, not the `fecha_disponibilidad` of each transaction.
