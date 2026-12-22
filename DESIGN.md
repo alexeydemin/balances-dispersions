@@ -113,6 +113,7 @@ dispersions (
   estado          text   NOT NULL,            -- proyectada | enviada | pagada | fallida | omitida
   absorbida_en    text,                       -- dispersion that received this one's transactions
   idempotency_key text,
+  cuenta_bancaria jsonb,                      -- bank account stored at freeze, used by every retry
   payout_id       text,
   intentos        int    NOT NULL DEFAULT 0,
   ultimo_error    text,
@@ -131,7 +132,9 @@ dispersions (
 
 **Each transaction gets its dispersion when it is written:**
 
-`fecha_dispersion = max(fecha_disponibilidad, last closed payout day of the company + 1)`
+`fecha_dispersion = max(fecha_disponibilidad, last closed payout day + 1)`
+
+The last closed payout day is one value for all companies (see 5.2), so a company with nothing to pay at 01:00 is closed too.
 
 Money that is already available goes to the next payout that is not sent yet. A transaction that comes late goes to the next payout without any extra logic. In the same commit, the writer adds the amount to that dispersion row (`estado = proyectada`). This row is the projected dispersion, so it has the same delay as the balance.
 
@@ -143,7 +146,7 @@ We set `fecha_dispersion` on insert, so payouts never need a mass `UPDATE` of mi
 
 1. The producer sends `POST /transactions` or `POST /transactions/batch`.
 2. The API checks the format and puts a command in the writer channel, together with a reply channel.
-3. For each batch, the writer reads the `transaction_id`s it already knows (one query per batch). A known id gets the first answer again if the data is the same, or `409` if the data is different.
+3. For each batch, the writer reads the `transaction_id`s it already knows (one query per batch) and also checks the ids seen earlier in the same batch. A known id gets the first answer again if the data is the same, or `409` if the data is different.
 4. A new id is decided:
    - `cargo`: `saldo_total += monto`
    - `contracargo`: `saldo_total −= monto`, always
@@ -152,7 +155,7 @@ We set `fecha_dispersion` on insert, so payouts never need a mass `UPDATE` of mi
 
 ### 5.2 Payout run
 
-At 01:00 Mexico City time, for each company with an open dispersion:
+At 01:00 Mexico City time, the scheduler sends one `close day` command to the writer: from this moment, new transactions go to the next day. Then, for each company with an open dispersion:
 
 ```mermaid
 stateDiagram-v2
@@ -167,21 +170,20 @@ stateDiagram-v2
   fallida --> [*]: transactions go to the next dispersion
 ```
 
-1. **Get the bank account.** Timeout and a few retries with backoff. If the answer is 404, or the API still fails: `fallida` with the reason. The transactions go to the next dispersion.
+1. **Get the bank account.** Timeout and a few retries with backoff. If the answer is 404, or the API still fails: `fallida` with the reason (no money was taken yet). The transactions go to the next dispersion.
 2. **Freeze**, a command to the writer:
-   - closes the day, so new transactions go to the next day;
    - adds older open dispersions (for example, after the service was down) to this one;
    - checks `monto > 0` and `saldo_total − monto ≥ 0`.
 
-   If the checks pass: `saldo_total −= monto`, `estado = enviada`, `idempotency_key = dispersion_id`, commit. Only after the commit do we call the payments API. If they fail: `omitida`, and the transactions go to the next dispersion.
+   If the checks pass: `saldo_total −= monto`, `estado = enviada`, `idempotency_key = dispersion_id`, store the bank account, commit. Every retry sends this stored request. Only after the commit do we call the payments API. If they fail: `omitida`, and the transactions go to the next dispersion.
 3. **`POST /payouts`:**
    - `estado: ok`: `pagada`.
-   - `estado: error`: `fallida`. The money goes back to `saldo_total` (a command to the writer). The transactions go to the next open dispersion. No retry on the same day, because the error can be permanent (blocked account, wrong CLABE).
+   - `estado: error`: one writer command, in one commit, only if the dispersion is still `enviada`: `fallida`, money back to `saldo_total`, transactions to the next open dispersion. The same command a second time changes nothing. No retry on the same day, because the error can be permanent (blocked account, wrong CLABE).
    - Timeout, connection error, HTTP 5xx: the result is unknown, and the money stays out of the balance. The reconciler calls `GET /payouts/{key}`. If the answer is `no_encontrado`, it sends `POST` again with the same key. The key makes a second payment impossible.
 4. **Crash at any point:** at start, the reconciler takes every dispersion in `enviada`. A frozen dispersion is never frozen again.
-5. **Missed run** (service down at 01:00): at start, and every minute, the scheduler runs a payout day that is due and not done. `UNIQUE (company_id, fecha)` and the single writer prevent a double run.
+5. **Missed run** (service down at 01:00): at start, and every minute, the scheduler checks whether the last closed day is before today and it is 01:00 or later. If so, it runs today's payout. `UNIQUE (company_id, fecha)` and the single writer prevent a double run.
 
-When a dispersion "goes to the next dispersion", its row gets `absorbida_en` = the next dispersion, and its `monto` is added to the next one. The transaction rows do not change.
+When a dispersion "goes to the next dispersion", its row gets `absorbida_en` = the next dispersion, and its `monto` is added to the next one. Dispersions it absorbed before move with it (their `absorbida_en` changes too), so `absorbida_en` always points to the last one. The transaction rows do not change.
 
 ### 5.3 CSV report
 
@@ -189,8 +191,9 @@ When a dispersion "goes to the next dispersion", its row gets `absorbida_en` = t
 
 - It streams rows from a database cursor (chunked HTTP), ordered by `seq`. Nothing is loaded fully in memory.
 - Rows: transactions with `fecha_dispersion` equal to the day of this dispersion, or to the day of a dispersion it absorbed.
+- `monto` in the CSV has a sign: `cargo` is positive, `devolucion` and `contracargo` are negative.
 - After the freeze, the set never changes, so the sum of `monto` always equals the dispersion `monto`.
-- `?desde_seq=` lets a client continue a download that broke.
+- `?despues_de={transaction_id}` lets a client continue a download that broke, after the last row it got.
 
 ## 6. Producer contract (short version)
 
@@ -212,9 +215,9 @@ When a dispersion "goes to the next dispersion", its row gets `absorbida_en` = t
 - A batch every 5 ms: about 25 rows per commit, about 200 commits/s. One commit is one multi-row insert and a few upserts: about 1–3 ms on SSD.
 - Balance delay: wait in the batch (≤ 5 ms) + commit (about 3 ms) + HTTP, so about 10 ms in the normal case. p99 depends mostly on PostgreSQL disk pauses. The budget is 500 ms.
 - One company that sends the whole peak changes nothing. The writer does not care which company a command is for.
-- Storage: about 86 M rows per day, about 15–25 GB per day with indexes. In production: partition `transactions` by `fecha_dispersion` and move old partitions to cheaper storage. Not in the demo.
+- Storage: about 86 M rows per day, about 15–25 GB per day with indexes. Archiving old data is needed in production and is out of scope here.
 - 10× load (50,000/s): the writer still uses less than 10% of a core, with about 250 rows per commit. The limit becomes the PostgreSQL write speed. Next step: split companies by `hash(company_id)` into N writers, each with its own database or partition. A very hot company stays on one shard, which is fine: one writer can decide far more than 50,000 per second.
-- High availability: two instances. Only the one that holds a PostgreSQL advisory lock runs the writer and the scheduler. If it dies, the lock is released, and the other instance gets the lock and continues the work.
+- High availability: two instances. Only the one that holds a PostgreSQL advisory lock runs the writer and the scheduler. The writer holds the lock on the same database connection it writes with, and stops at once if this connection breaks, so two writers never run together. The other instance then gets the lock, loads the state and continues.
 
 ## 8. Open points (to move to DECISIONS.md)
 
