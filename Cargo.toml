@@ -2,6 +2,8 @@
 name = "balances"
 version = "0.1.0"
 edition = "2024"
+# `cargo run` starts the service; the demo fake APIs are `cargo run --bin fake_apis`.
+default-run = "balances"
 
 [dependencies]
 axum = "0.8.9"

@@ -15,19 +15,27 @@ services:
       interval: 1s
       retries: 30
 
+  # Fake bank accounts and payments APIs for the demo (src/bin/fake_apis.rs), from the same image.
+  fake-apis:
+    build: .
+    init: true
+    command: ["/fake_apis"]
+
   app:
     build: .
     init: true
     environment:
       DATABASE_URL: postgres://app:app@db:5432/balances
-      # The payout loop runs only when both are set, for example BANK_ACCOUNTS_URL=http://host:9000
-      BANK_ACCOUNTS_URL: ${BANK_ACCOUNTS_URL:-}
-      PAYMENTS_URL: ${PAYMENTS_URL:-}
+      # The payout loop runs only when both are set. The default is the fake APIs.
+      BANK_ACCOUNTS_URL: ${BANK_ACCOUNTS_URL:-http://fake-apis:9000}
+      PAYMENTS_URL: ${PAYMENTS_URL:-http://fake-apis:9000}
     ports:
       - "8080:8080"
     depends_on:
       db:
         condition: service_healthy
+      fake-apis:
+        condition: service_started
 
 volumes:
   pgdata:
