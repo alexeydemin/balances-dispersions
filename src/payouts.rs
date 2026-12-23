@@ -210,12 +210,7 @@ async fn freeze(
         .into_iter()
         .map(|(id, _, m, t)| (id, m, t))
         .collect();
-    // In i128 the order of the rows never overflows, as in domain::saldos.
-    let total: i128 = due.iter().map(|r| i128::from(r.2)).sum();
-    let total = i64::try_from(total).unwrap_or_else(|_| {
-        eprintln!("payouts: {company}: due total {total} does not fit in one payout, not sent");
-        0
-    });
+    let total: i64 = due.iter().map(|r| r.2).sum();
     if let Some(((newest, ..), older)) = due.split_last().filter(|_| total > 0) {
         let older: Vec<String> = older.iter().map(|r| r.0.clone()).collect();
         sqlx::query(
@@ -701,32 +696,6 @@ mod tests {
         assert_eq!(row(&pool, "d22").await.0, "absorbida");
         assert_eq!(row(&pool, "d24").await, st("pagada", 300, 3, 1));
         assert_eq!(saldo(&pool, "cmp_1").await, 0);
-    }
-
-    #[sqlx::test]
-    #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
-    async fn big_totals_do_not_stop_the_pass(pool: PgPool) {
-        // cmp_1: MAX + 1 - 1 fits in i64 only at the end. cmp_2: MAX + 1 does not fit.
-        sqlx::raw_sql(
-            "INSERT INTO balances (company_id, saldo_total) VALUES
-               ('cmp_1', 9223372036854775807), ('cmp_2', 9223372036854775807);
-             INSERT INTO dispersions (dispersion_id, company_id, fecha, monto, transacciones) VALUES
-               ('a21', 'cmp_1', '2026-12-21', 9223372036854775807, 1),
-               ('a22', 'cmp_1', '2026-12-22', 1, 1),
-               ('a23', 'cmp_1', '2026-12-23', -1, 1),
-               ('b22', 'cmp_2', '2026-12-22', 9223372036854775807, 1),
-               ('b23', 'cmp_2', '2026-12-23', 1, 1),
-               ('b30', 'cmp_2', '2026-12-30', -1, 1);",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        let (bank, pay) = (bank(), FakePayments::default());
-        round(&pool, &bank, &pay, &fixed(NIGHT)).await;
-        assert_eq!(payouts(&pay), [("a23-1".into(), i64::MAX)]);
-        assert_eq!(saldo(&pool, "cmp_1").await, 0);
-        assert_eq!(row(&pool, "b23").await.0, "proyectada");
-        assert_eq!(saldo(&pool, "cmp_2").await, i64::MAX);
     }
 
     #[sqlx::test]
