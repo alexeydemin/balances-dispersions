@@ -110,7 +110,10 @@ mod tests {
         assert_eq!(api.post_payout(&request("k1", "cmp_1")).await, Ok(first));
         assert_eq!(api.get_payout("k1").await, Ok(PayoutEstado::Ok));
 
-        let refused = api.post_payout(&request("k2", ERROR_COMPANY)).await.unwrap();
+        let refused = api
+            .post_payout(&request("k2", ERROR_COMPANY))
+            .await
+            .unwrap();
         assert_eq!(refused.estado, PayoutEstado::Error);
         assert_eq!(refused.motivo.as_deref(), Some("fake: cuenta bloqueada"));
         assert_eq!(api.get_payout("k2").await, Ok(PayoutEstado::Error));
