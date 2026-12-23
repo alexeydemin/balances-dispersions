@@ -1,0 +1,30 @@
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: balances
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      # -h localhost: during first init the server listens only on the unix socket
+      test: ["CMD", "pg_isready", "-h", "localhost", "-U", "app", "-d", "balances"]
+      interval: 1s
+      retries: 30
+
+  app:
+    build: .
+    init: true
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/balances
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
