@@ -149,7 +149,7 @@ We set `fecha_dispersion` on insert, so payouts never need a mass `UPDATE` of mi
 
 ### 5.2 Payouts
 
-One loop runs every minute. Several instances may run it at the same time: every change is a conditional update under the company lock, and the payment key prevents a second payment. A missed 01:00 or a crash needs no special case: the next round does the work.
+One loop runs every minute and handles up to 16 companies at the same time. Several instances may run it at the same time: every change is a conditional update under the company lock, and the payment key prevents a second payment. A missed 01:00 or a crash needs no special case: the next round does the work.
 
 ```mermaid
 stateDiagram-v2
@@ -166,7 +166,7 @@ stateDiagram-v2
 Each round:
 
 1. **Send.** For each company whose due `proyectada` dispersions add up to more than 0, or that has a `fallida` one whose last attempt (`enviada_en`) was before the last 01:00:
-   1. Get the bank account (timeout, a few retries). If the answer is 404, or the API fails: not sent in this round, the reason goes to `ultimo_error`, no money is taken.
+   1. Get the bank account (5 s timeout, 3 tries). If the answer is 404, or the API fails: not sent in this round, the reason goes to `ultimo_error`, no money is taken.
    2. Freeze, in one DB transaction under the company lock:
       - The newest due `proyectada` dispersion adds the `monto` of the older due ones. If the total is above 0: the older ones become `absorbida` (`absorbida_por` = this one), `saldo_total −= monto`, `estado = enviada`, `intentos += 1`, store the bank account, commit. If not: nothing changes, it waits for more money.
       - A `fallida` dispersion is sent again the same way with its own transactions. It is never absorbed.
