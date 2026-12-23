@@ -267,8 +267,10 @@ async fn post(
             return Ok(());
         }
     };
-    let motivo = (answer.estado == PayoutEstado::Error)
-        .then(|| answer.motivo.unwrap_or_else(|| "error".into()));
+    // Without a motivo, `finish` writes 'error' when GET confirms the refusal.
+    let motivo = answer
+        .motivo
+        .filter(|_| answer.estado == PayoutEstado::Error);
     // Keep what the answer says about this attempt, also if `check` already resolved it:
     // a payout_id to match the payment, the reason of a refusal. Money and estado stay.
     sqlx::query(
