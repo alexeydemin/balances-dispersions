@@ -23,14 +23,20 @@ mod tests {
         };
     }
 
-    /// Valid rows of every kind the design allows.
+    /// Valid rows of every kind, made by the transitions of DESIGN.md 5.2.
     const GOOD: &str = concat!(
-        "INSERT INTO balances (company_id) VALUES ('cmp_1');",
-        "INSERT INTO dispersions (dispersion_id, company_id, fecha, monto, transacciones, estado,",
-        " intentos, cuenta_bancaria, enviada_en)",
-        " VALUES ('dsp_sent', 'cmp_1', '2026-12-02', 300, 2, 'enviada', 1, '{}', now());",
-        dsp!("('cmp_1', '2026-12-01', 100, 1, 'absorbida', 0, 'dsp_sent', NULL, NULL);"),
-        dsp!("('cmp_1', '2026-12-03', -50, 1, 'proyectada', 0, NULL, NULL, NULL);"),
+        "INSERT INTO balances (company_id) VALUES ('cmp_1'), ('cmp_2');",
+        "INSERT INTO dispersions (dispersion_id, company_id, fecha, monto, transacciones) VALUES",
+        " ('dsp_1', 'cmp_1', '2026-12-01', 100, 1), ('dsp_2', 'cmp_1', '2026-12-02', 200, 1),",
+        " ('dsp_3', 'cmp_1', '2026-12-03', -50, 1);",
+        // freeze: dsp_2 absorbs dsp_1 and is sent
+        "UPDATE dispersions SET estado = 'absorbida', absorbida_por = 'dsp_2' WHERE dispersion_id = 'dsp_1';",
+        "UPDATE dispersions SET estado = 'enviada', monto = 300, transacciones = 2, intentos = 1,",
+        " cuenta_bancaria = '{}', enviada_en = now() WHERE dispersion_id = 'dsp_2';",
+        // GET says error, money back; after 01:00 a new attempt; paid
+        "UPDATE dispersions SET estado = 'fallida', resuelta_en = now() WHERE dispersion_id = 'dsp_2';",
+        "UPDATE dispersions SET estado = 'enviada', intentos = 2, enviada_en = now() WHERE dispersion_id = 'dsp_2';",
+        "UPDATE dispersions SET estado = 'pagada', resuelta_en = now() WHERE dispersion_id = 'dsp_2';",
         txn!("('txn_1', 'cmp_1', 'cargo', 100, 'aplicada', now(), '2026-12-01', '2026-12-01'),"),
         "('txn_2', 'cmp_1', 'devolucion', 500, 'rechazada', now(), '2026-12-01', NULL),",
         "('txn_3', 'cmp_1', 'contracargo', 50, 'aplicada', now(), '2026-12-01', '2026-12-03');",
@@ -54,12 +60,15 @@ mod tests {
         ("dispersions_transacciones_check",               dsp!("('cmp_1', '2026-12-09', 1, 0, 'proyectada', 0, NULL, NULL, NULL)")),
         ("dispersions_estado_check",                      dsp!("('cmp_1', '2026-12-09', 1, 1, 'cancelada', 1, NULL, '{}', now())")),
         ("dispersions_absorbida_por",                     dsp!("('cmp_1', '2026-12-09', 1, 1, 'absorbida', 0, NULL, NULL, NULL)")),
-        ("dispersions_absorbida_por",                     dsp!("('cmp_1', '2026-12-09', 1, 1, 'proyectada', 0, 'dsp_sent', NULL, NULL)")),
-        ("dispersions_absorbida_por_fkey",                dsp!("('cmp_1', '2026-12-09', 1, 1, 'absorbida', 0, 'dsp_x', NULL, NULL)")),
+        ("dispersions_absorbida_por",                     dsp!("('cmp_1', '2026-12-09', 1, 1, 'proyectada', 0, 'dsp_2', NULL, NULL)")),
+        ("dispersions_company_id_absorbida_por_fkey",     dsp!("('cmp_1', '2026-12-09', 1, 1, 'absorbida', 0, 'dsp_x', NULL, NULL)")),
+        ("dispersions_company_id_absorbida_por_fkey",     dsp!("('cmp_2', '2026-12-09', 1, 1, 'absorbida', 0, 'dsp_2', NULL, NULL)")),
+        ("dispersions_intentos_check",                    dsp!("('cmp_1', '2026-12-09', 1, 1, 'fallida', -1, NULL, '{}', now())")),
         ("dispersions_sent_has_intentos",                 dsp!("('cmp_1', '2026-12-09', 1, 1, 'enviada', 0, NULL, '{}', now())")),
         ("dispersions_sent_has_intentos",                 dsp!("('cmp_1', '2026-12-09', 1, 1, 'proyectada', 1, NULL, '{}', now())")),
         ("dispersions_sent_has_account",                  dsp!("('cmp_1', '2026-12-09', 1, 1, 'fallida', 1, NULL, NULL, now())")),
         ("dispersions_sent_has_account",                  dsp!("('cmp_1', '2026-12-09', 1, 1, 'pagada', 1, NULL, '{}', NULL)")),
+        ("dispersions_sent_monto_positive",               dsp!("('cmp_1', '2026-12-09', 0, 1, 'enviada', 1, NULL, '{}', now())")),
     ];
 
     #[sqlx::test]
