@@ -1,0 +1,32 @@
+//! HTTP API.
+
+use axum::{Router, extract::State, http::StatusCode, routing::get};
+use sqlx::PgPool;
+
+pub fn router(pool: PgPool) -> Router {
+    Router::new().route("/health", get(health)).with_state(pool)
+}
+
+/// 200 when the database answers, else 503.
+async fn health(State(pool): State<PgPool>) -> StatusCode {
+    match sqlx::query("SELECT 1").execute(&pool).await {
+        Ok(_) => StatusCode::OK,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn health_is_503_when_database_does_not_answer() {
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(1))
+            .connect_lazy("postgres://x@127.0.0.1:1/x")
+            .unwrap();
+        assert_eq!(health(State(pool)).await, StatusCode::SERVICE_UNAVAILABLE);
+    }
+}
