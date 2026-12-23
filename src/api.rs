@@ -3,7 +3,7 @@
 use axum::{Router, extract::State, http::StatusCode, routing::get};
 use sqlx::PgPool;
 
-use crate::reads;
+use crate::{reads, report};
 
 pub fn router(pool: PgPool) -> Router {
     Router::new()
@@ -12,6 +12,10 @@ pub fn router(pool: PgPool) -> Router {
         .route(
             "/companies/{company_id}/dispersions",
             get(reads::dispersions),
+        )
+        .route(
+            "/dispersions/{dispersion_id}/report.csv",
+            get(report::report),
         )
         .with_state(pool)
 }

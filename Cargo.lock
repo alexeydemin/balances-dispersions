@@ -97,6 +97,7 @@ dependencies = [
  "axum",
  "chrono",
  "chrono-tz",
+ "futures-util",
  "reqwest",
  "serde",
  "serde_json",
