@@ -5,7 +5,7 @@ Places where a more complex option was proposed, what we chose, and what our cho
 ## Design
 
 **A single writer in memory → a lock on the balance row of each company.** The first design had one writer task for all companies: balances in memory, commands over channels, a batch commit every few milliseconds, the state loaded at start, and only one instance (a standby took over with a leader lock). We dropped it. The producer sends only one request per company at a time, so the writer never merged requests of a hot company: the list in one request already does that, and PostgreSQL merges commits of different companies by itself. Two writer instances would also each approve a `devolucion` from their own copy of a balance. Now every request is one DB transaction under the lock of the company's balance row, and any number of instances can run with no leader.
-Cost: a hot company is fast only if the producer sends big lists. Every request pays for one lock and one trip to the database.
+Cost: a hot company is fast only if the producer sends big lists. Every request pays for the locks of its companies and its own queries to the database.
 
 **A stored "day closed" state → the payout day from the clock.** The first design closed the day for all companies with a separate step. A crash right after that step lost the payouts of the day, so it needed a `closed_days` table and a rule to redo closed days at start. Now nothing is stored: P (the next payout day) comes from the clock, and a dispersion is due when its `fecha` is before P.
 Cost: the result depends on correct clocks (see the next item). A payout leaves between 01:00 and 01:01, plus the time of the pass.
@@ -24,7 +24,7 @@ Cost: today's available money is paid even if a large debt for a later date is a
 ## Payout loop
 
 **Two loops (send and check) → one loop.** A review proposed separate loops, so that a slow bank accounts API does not delay the checks of sent payouts. We kept one loop: each pass sends, then checks. The spec has no time limit for payouts.
-Cost: if the bank accounts API hangs, a company takes up to 15 s (3 tries of 5 s), 16 companies at a time: about 16 minutes for 1,000 companies. All that time no payout is checked, and the money of refused payouts comes back later. If `send` fails with a database error, `check` does not run in that pass.
+Cost: if the bank accounts API hangs, a company takes about 15 s (3 tries of 5 s), 16 companies at a time: about 16 minutes for 1,000 companies. All that time no payout is checked, and the money of refused payouts comes back later. If `send` fails with a database error, `check` does not run in that pass.
 
 **Alerts for stuck payouts → none in the service.** Reviews proposed an error when a payout stays `enviada` longer than N hours, and a manual recovery step in the README. Not done: alerts belong to monitoring built on the logs, not to the service. The only reaction in code is to stop the process on a panic of the loop (DECISIONS.md).
 Cost: a payout whose `GET` keeps failing, or answers `en_proceso`, is asked every minute with no end. If the payments API does not store a refused `POST` (our assumption in DECISIONS.md), the same `POST` is sent every minute and the money stays out of the balance. Failures show only in `ultimo_error` and the log.
@@ -39,5 +39,5 @@ Cost: a broken download (about 133 MB for 2 million rows) starts again from the 
 
 ## More than the spec asks
 
-**A real HTTP client, a fake API server and a load test → kept.** The spec says a trait with a fake for tests is enough to simulate the APIs, and that real load tests are not needed. A review proposed to delete `Http` (`src/clients.rs`), `src/bin/fake_apis.rs` and `examples/load.rs`. We kept them: with them, `docker compose` shows a real payout and a refused one from end to end, and the numbers in DESIGN.md section 7 are measured, not guessed.
-Cost: about 550 more lines to keep correct (the client about 130, the fake server 121, the load test 299, without tests), and `reqwest` only for APIs that are simulated here.
+**A real HTTP client, a fake API server and a load test → kept.** The spec says a trait with a fake for tests is enough to simulate the APIs, and that real load tests are not needed. A review proposed to delete `Http` (`src/clients.rs`), `src/bin/fake_apis.rs` and `examples/load.rs`. We kept them: with them, `docker compose` shows a real payout and a refused one from end to end, and the numbers in DESIGN.md 7.2 are measured, not guessed.
+Cost: about 550 more lines to keep correct (the client about 130, the fake server 121, the load test 299), and the `reqwest` dependency, used only by this code.
