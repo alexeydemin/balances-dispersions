@@ -25,19 +25,22 @@ impl Tipo {
     }
 }
 
-/// Parses pesos with exactly 2 decimals into centavos: `"150.25"` -> `15025`.
-/// `None` for anything else: a sign, spaces, other decimals, zero, or more than `i64` holds.
+/// Parses pesos with 0, 1 or 2 decimals into centavos: `"150"` -> `15000`, `"150.5"` -> `15050`,
+/// `"150.25"` -> `15025`. `None` for anything else: a sign, spaces, more decimals, a dot without digits on
+/// both sides, zero, or more than `i64` holds.
 pub fn parse_monto(s: &str) -> Option<i64> {
-    let (pesos, centavos) = s.split_once('.')?;
+    let (pesos, decimals) = s.split_once('.').unwrap_or((s, "00"));
     let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-    if !digits(pesos) || !digits(centavos) || centavos.len() != 2 {
+    if !digits(pesos) || !digits(decimals) || decimals.len() > 2 {
         return None;
     }
+    // ".5" is 50 centavos, ".05" is 5.
+    let centavos = decimals.parse::<i64>().ok()? * if decimals.len() == 1 { 10 } else { 1 };
     let monto = pesos
         .parse::<i64>()
         .ok()?
         .checked_mul(100)?
-        .checked_add(centavos.parse().ok()?)?;
+        .checked_add(centavos)?;
     (monto > 0).then_some(monto)
 }
 
@@ -110,10 +113,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_monto_takes_pesos_with_two_decimals() {
+    fn parse_monto_takes_pesos_with_up_to_two_decimals() {
         assert_eq!(parse_monto("150.25"), Some(15025));
+        assert_eq!(parse_monto("150.5"), Some(15050));
+        assert_eq!(parse_monto("150"), Some(15000));
         assert_eq!(parse_monto("8000.00"), Some(800_000));
         assert_eq!(parse_monto("0.01"), Some(1));
+        assert_eq!(parse_monto("0.05"), Some(5));
+        assert_eq!(parse_monto("0.5"), Some(50));
+        assert_eq!(parse_monto("1"), Some(100));
+        assert_eq!(parse_monto("92233720368547758"), Some(i64::MAX - 7));
+        assert_eq!(parse_monto("92233720368547758.0"), Some(i64::MAX - 7));
         assert_eq!(parse_monto("92233720368547758.07"), Some(i64::MAX));
     }
 
@@ -123,10 +133,11 @@ mod tests {
             "1.234",
             "-5",
             "abc",
-            "150",
-            "150.5",
             "",
+            "0",
+            "0.0",
             "0.00",
+            "150.",
             "1.",
             ".50",
             "+5.00",
@@ -136,8 +147,12 @@ mod tests {
             "1e3",
             "1,50",
             "1.2.3",
+            ".",
             "92233720368547758.08",
+            "92233720368547758.1",
+            "92233720368547759",
             "١٢.٠٠",
+            "١٢",
         ] {
             assert_eq!(parse_monto(s), None, "{s:?}");
         }

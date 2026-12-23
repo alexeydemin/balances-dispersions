@@ -1,10 +1,29 @@
 //! HTTP API.
 
-use axum::{Router, extract::State, http::StatusCode, routing::get};
+use axum::{
+    Router,
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+};
 use sqlx::PgPool;
 
+use crate::{intake, reads, report};
+
 pub fn router(pool: PgPool) -> Router {
-    Router::new().route("/health", get(health)).with_state(pool)
+    Router::new()
+        .route("/health", get(health))
+        .route("/transactions", post(intake::post_transactions))
+        .route("/companies/{company_id}/balance", get(reads::balance))
+        .route(
+            "/companies/{company_id}/dispersions",
+            get(reads::dispersions),
+        )
+        .route(
+            "/dispersions/{dispersion_id}/report.csv",
+            get(report::report),
+        )
+        .with_state(pool)
 }
 
 /// 200 when the database answers, else 503.

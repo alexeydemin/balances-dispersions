@@ -185,14 +185,30 @@ Only a dispersion that was never sent can be absorbed, and only by the dispersio
 
 `GET /dispersions/{dispersion_id}/report.csv`
 
-- It streams rows from a database cursor (chunked HTTP). Nothing is loaded fully in memory.
-- Rows: transactions with `fecha_dispersion` equal to the day of this dispersion, or to the day of a dispersion with `absorbida_por` = this one. Ordered by `(fecha_dispersion, seq)`, which follows the index.
+- Columns: `transaction_id,tipo,monto,fecha_creacion,fecha_disponibilidad`. `monto` is in pesos with 2 decimals. `fecha_creacion` is in Mexico City time with its offset. A `transaction_id` with a comma, a quote or a line break is put in quotes (RFC 4180).
+- It streams rows from a database cursor (chunked HTTP), 1,000 rows per `FETCH`. Nothing is loaded fully in memory: while it sent 2 million rows (133 MB), the service process stayed at about 10 MB.
+- Rows: transactions with `fecha_dispersion` equal to the day of this dispersion, or to the day of a dispersion with `absorbida_por` = this one. Ordered by `(fecha_dispersion, seq)`. The days are passed as a list (`fecha_dispersion = ANY($2)`), so PostgreSQL reads the index in this order and does not sort. With a subquery instead of the list, it sorts all rows first.
 - `monto` in the CSV has a sign: `cargo` is positive, `devolucion` and `contracargo` are negative.
-- After the freeze, the set never changes, so the sum of `monto` always equals the dispersion `monto`. For a `proyectada` dispersion the report is a snapshot: the dispersion row and the transaction rows are read in one `REPEATABLE READ` transaction.
+- After the freeze, the set never changes, so the sum of `monto` always equals the dispersion `monto`. The dispersion row and the transaction rows are read in one `REPEATABLE READ, READ ONLY` transaction. The answer has the `monto` and `transacciones` of that row in the headers `x-dispersion-monto` and `x-dispersion-transacciones`. So for a `proyectada` dispersion the report is a snapshot, and its sum equals the header even if new transactions come during the download.
+- Answers: `200` with the CSV. `404`: unknown `dispersion_id`. `500`: database error before the first byte. A database error later closes the connection without the last chunk, so a cut file never looks complete.
+- A download holds one database connection until it ends.
+
+### 5.4 Reads
+
+`GET /companies/{company_id}/balance` and `GET /companies/{company_id}/dispersions?fecha=YYYY-MM-DD`, with the fields of the spec.
+
+- Amounts are JSON numbers in pesos with exactly 2 decimals (`8000.00`), written from centavos without floating point. Times are Mexico City time with milliseconds (`2026-12-01T14:32:10.123-06:00`).
+- The balance is one SQL statement (the balance row joined with its future availability totals), so both parts come from the same commit.
+- `dispersions` returns the dispersion whose payout day is `fecha`, in any `estado`. There is at most one, but the answer is a list, as in the spec. Extra field `absorbida_por`: for `estado = absorbida`, the dispersion that took its money.
+- Errors have the body `{"error": "<code>"}`:
+  - `404 company_no_encontrada`: no balance row, so the company never sent a transaction.
+  - `400 fecha_invalida`: `fecha` is missing or is not a `YYYY-MM-DD` date.
+  - `500 error_interno`: the database failed.
 
 ## 6. Producer contract (short version)
 
 - HTTP + JSON. `POST /transactions` takes a list of one or more transactions, in order.
+- Each item is an object: `transaction_id` and `company_id` (strings of 1 to 255 bytes, no NUL), `tipo` (`cargo`, `devolucion` or `contracargo`), `monto` (a string, section 8), `fecha_creacion` (RFC 3339 with an offset; stored with microseconds), `fecha_disponibilidad` (`YYYY-MM-DD`).
 - Answers:
   - `200` with one result per item, in the same order: `{"transaction_id": …, "estado": "aplicada"}` or `{"transaction_id": …, "estado": "rechazada", "motivo": "saldo_insuficiente"}`. A rejection is a business result, not an error.
   - `400`: an item is invalid. `409`: an item has a known `transaction_id` with different data. In both cases nothing is applied. Do not retry the same request.
@@ -219,4 +235,4 @@ Only a dispersion that was never sent can be absorbed, and only by the dispersio
 - The `fecha` of a dispersion is the payout day, not the `fecha_disponibilidad` of each transaction.
 - Payments API: only `estado: ok` or `estado: error` is a final answer; anything else means "unknown". Money goes back only when `GET /payouts/{key}` answers `error`. We assume that a `POST` answered with `error` is stored by the API, so `GET` then answers `error` too.
 - Order means arrival order inside one company.
-- Amounts in JSON: pesos with 2 decimals, as in the examples. The producer sends `monto` as a decimal string, for example `"150.25"`, so no floating point is used.
+- Amounts in JSON: pesos. The producer sends `monto` as a decimal string with 0, 1 or 2 decimals, for example `"150"`, `"150.5"` or `"150.25"`, so no floating point is used.
