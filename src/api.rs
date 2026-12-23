@@ -1,13 +1,19 @@
 //! HTTP API.
 
-use axum::{Router, extract::State, http::StatusCode, routing::get};
+use axum::{
+    Router,
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+};
 use sqlx::PgPool;
 
-use crate::{reads, report};
+use crate::{intake, reads, report};
 
 pub fn router(pool: PgPool) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/transactions", post(intake::post_transactions))
         .route("/companies/{company_id}/balance", get(reads::balance))
         .route(
             "/companies/{company_id}/dispersions",
