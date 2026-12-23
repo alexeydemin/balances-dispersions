@@ -219,4 +219,4 @@ Only a dispersion that was never sent can be absorbed, and only by the dispersio
 - The `fecha` of a dispersion is the payout day, not the `fecha_disponibilidad` of each transaction.
 - Payments API: only `estado: ok` or `estado: error` is a final answer; anything else means "unknown". Money goes back only when `GET /payouts/{key}` answers `error`. We assume that a `POST` answered with `error` is stored by the API, so `GET` then answers `error` too.
 - Order means arrival order inside one company.
-- Amounts in JSON: pesos with 2 decimals, as in the examples. The producer sends `monto` as a decimal string, for example `"150.25"`, so no floating point is used.
+- Amounts in JSON: pesos. The producer sends `monto` as a decimal string with 0, 1 or 2 decimals, for example `"150"`, `"150.5"` or `"150.25"`, so no floating point is used.
