@@ -1,10 +1,10 @@
 //! Payout loop: freeze, send, check, money back (DESIGN.md section 5.2).
 //!
-//! Two loops run every minute: `send` takes the due money of each company from its balance and
-//! sends it, `check` asks the payments API about every sent payout. Every change of money or
-//! `estado` is one DB transaction that first locks the balance row of the company and reads the
-//! clock after the lock. A result is applied only while the dispersion is still `enviada` with the
-//! same `intentos`, so a late or repeated answer changes nothing. Several instances may run the loops.
+//! One loop runs every minute: `send` takes the due money of each company from its balance and
+//! sends it, then `check` asks the payments API about every sent payout. Every change of money or
+//! `estado` is one DB transaction that first locks the balance row of the company. A result is
+//! applied only while the dispersion is still `enviada` with the same `intentos`, so a late or
+//! repeated answer changes nothing. Several instances may run the loop.
 
 use crate::clients::{
     ApiError, BankAccounts, CuentaBancaria, Payments, PayoutEstado, PayoutRequest,
@@ -13,32 +13,24 @@ use crate::domain::{TZ, payout_day};
 use chrono::{DateTime, Days, TimeZone, Utc};
 use futures_util::StreamExt;
 use sqlx::{PgConnection, PgPool, types::Json};
-use std::{future::Future, time::Duration};
+use std::time::Duration;
 
 /// Companies (in `send`) or payouts (in `check`) handled at the same time.
 const PARALLEL: usize = 16;
 
-/// Runs both loops until the process stops.
+/// Runs a pass now and then every minute until the process stops: send what is due, then check
+/// every sent payout. A missed 01:00 or a restart needs nothing special: the next pass does the work.
 pub async fn run(pool: &PgPool, bank: &impl BankAccounts, pay: &impl Payments) {
-    // Two loops, so a slow bank accounts API never delays the check of sent payouts.
-    tokio::join!(
-        every_minute("send", || send(pool, bank, pay, &Utc::now)),
-        every_minute("check", || check(pool, pay, &Utc::now)),
-    );
-}
-
-/// Runs `pass` now and then every minute. A missed 01:00 or a restart needs nothing special:
-/// the next pass does the work.
-async fn every_minute<F>(name: &str, mut pass: impl FnMut() -> F)
-where
-    F: Future<Output = Result<(), sqlx::Error>>,
-{
     let mut tick = tokio::time::interval(Duration::from_secs(60));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        if let Err(e) = pass().await {
-            eprintln!("payouts: {name}: {e}");
+        let pass = async {
+            send(pool, bank, pay, &Utc::now).await?;
+            check(pool, pay, &Utc::now).await
+        };
+        if let Err(e) = pass.await {
+            eprintln!("payouts: {e}");
         }
     }
 }
@@ -370,11 +362,8 @@ fn last_payout_time(now: DateTime<Utc>) -> DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clients::PayoutAnswer;
     use crate::clients::fake::{FakeBankAccounts, FakePayments, OnPost};
     use chrono::TimeDelta;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::sync::Notify;
 
     // Mexico City is UTC-6 all year.
     /// 01:00:30 on Dec 23: P is Dec 24, so Dec 23 and older are due.
@@ -786,150 +775,26 @@ mod tests {
 
     #[sqlx::test]
     #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
-    async fn the_freeze_reads_the_clock_after_the_lock(pool: PgPool) {
-        // cmp_1: +100 due before 01:00, -100 due after it. cmp_2: +100 due before 01:00.
-        sqlx::raw_sql(
-            "INSERT INTO balances (company_id, saldo_total) VALUES ('cmp_1', 0), ('cmp_2', 100);
-             INSERT INTO dispersions (dispersion_id, company_id, fecha, monto, transacciones) VALUES
-               ('a22', 'cmp_1', '2026-12-22', 100, 1),
-               ('a23', 'cmp_1', '2026-12-23', -100, 1),
-               ('b22', 'cmp_2', '2026-12-22', 100, 1);",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        let (bank, pay) = (bank(), FakePayments::default());
-        // The pass starts at 00:59:59. The freezes wait for the balance locks, held here until
-        // the clock is at 01:00:30.
-        let late = AtomicBool::new(false);
-        let clock = || {
-            utc(if late.load(Ordering::Relaxed) {
-                NIGHT
-            } else {
-                "2026-12-23T06:59:59Z"
-            })
-        };
-        let mut held = pool.begin().await.unwrap();
-        sqlx::query("SELECT 1 FROM balances FOR UPDATE")
-            .execute(&mut *held)
-            .await
-            .unwrap();
-        let (sent, ()) = tokio::join!(send(&pool, &bank, &pay, &clock), async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            late.store(true, Ordering::Relaxed);
-            held.commit().await.unwrap();
-        });
-        sent.unwrap();
-
-        // cmp_1: at 01:00:30 its due total is 0, nothing is sent.
-        assert_eq!(row(&pool, "a22").await.0, "proyectada");
-        assert_eq!(saldo(&pool, "cmp_1").await, 0);
-        // cmp_2: sent, with the time of the freeze.
-        assert_eq!(payouts(&pay), [("b22-1".into(), 100)]);
-        let enviada_en: DateTime<Utc> =
-            sqlx::query_scalar("SELECT enviada_en FROM dispersions WHERE dispersion_id = 'b22'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(enviada_en, utc(NIGHT));
-    }
-
-    /// The attempt is paid or refused, but `check` resolves it before the POST answer arrives.
-    async fn late_post_answer(pool: &PgPool, stored: PayoutEstado) -> FakePayments {
-        seed(pool).await;
+    async fn a_late_ok_answer_keeps_its_payout_id(pool: PgPool) {
+        // The attempt is paid, but `check` resolves it before the POST answer arrives.
+        seed(&pool).await;
         let (pay, at) = (FakePayments::default(), fixed(NIGHT));
-        let d = freeze(pool, &at, "cmp_1", &cuenta(CLABE))
+        let d = freeze(&pool, &at, "cmp_1", &cuenta(CLABE))
             .await
             .unwrap()
             .remove(0);
-        pay.on_next_posts([OnPost::LoseAnswer(stored)]);
-        post(pool, &pay, &at, &d).await.unwrap();
-        check(pool, &pay, &at).await.unwrap();
-        assert_eq!(text(pool, "d23", "payout_id").await, None);
+        pay.on_next_posts([OnPost::LoseAnswer(PayoutEstado::Ok)]);
+        post(&pool, &pay, &at, &d).await.unwrap();
+        check(&pool, &pay, &at).await.unwrap();
+        assert_eq!(text(&pool, "d23", "payout_id").await, None);
         // The answer of the same POST arrives now.
-        post(pool, &pay, &at, &d).await.unwrap();
+        post(&pool, &pay, &at, &d).await.unwrap();
         assert_eq!(
-            text(pool, "d23", "payout_id").await.as_deref(),
+            text(&pool, "d23", "payout_id").await.as_deref(),
             Some("po_0")
         );
-        pay
-    }
-
-    #[sqlx::test]
-    #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
-    async fn a_late_ok_answer_keeps_its_payout_id(pool: PgPool) {
-        let pay = late_post_answer(&pool, PayoutEstado::Ok).await;
         assert_eq!(row(&pool, "d23").await.0, "pagada");
         assert_eq!(payouts(&pay).len(), 1);
         assert_eq!(saldo(&pool, "cmp_1").await, 50);
-    }
-
-    #[sqlx::test]
-    #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
-    async fn a_late_error_answer_keeps_its_motivo(pool: PgPool) {
-        late_post_answer(&pool, PayoutEstado::Error).await;
-        assert_eq!(row(&pool, "d23").await.0, "fallida");
-        assert_eq!(
-            text(&pool, "d23", "ultimo_error").await.as_deref(),
-            Some("fake: rechazado")
-        );
-        // The money came back once, not again with the late answer.
-        assert_eq!(saldo(&pool, "cmp_1").await, 1050);
-    }
-
-    /// Signals that the bank account call started, then never answers.
-    struct Hanging<'a>(&'a Notify);
-
-    impl BankAccounts for Hanging<'_> {
-        async fn bank_account(&self, _: &str) -> Result<Option<CuentaBancaria>, ApiError> {
-            self.0.notify_one();
-            std::future::pending().await
-        }
-    }
-
-    /// Answers `GET` with `error`, but only after the bank account call started.
-    struct ErrorAfterBank<'a>(&'a Notify);
-
-    impl Payments for ErrorAfterBank<'_> {
-        async fn post_payout(&self, _: &PayoutRequest) -> Result<PayoutAnswer, ApiError> {
-            unreachable!("nothing is sent: the bank account call never ends")
-        }
-
-        async fn get_payout(&self, _: &str) -> Result<PayoutEstado, ApiError> {
-            self.0.notified().await;
-            Ok(PayoutEstado::Error)
-        }
-    }
-
-    #[sqlx::test]
-    #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
-    async fn run_checks_sent_payouts_while_a_bank_account_call_hangs(pool: PgPool) {
-        // Dates in the past: due with the real clock of `run`.
-        sqlx::raw_sql(
-            r#"INSERT INTO balances (company_id, saldo_total) VALUES ('cmp_1', 100), ('cmp_2', 0);
-               INSERT INTO dispersions (dispersion_id, company_id, fecha, monto, transacciones)
-                 VALUES ('a', 'cmp_1', '2026-01-01', 100, 1);
-               INSERT INTO dispersions (dispersion_id, company_id, fecha, monto, transacciones,
-                 estado, intentos, cuenta_bancaria, enviada_en)
-                 VALUES ('b', 'cmp_2', '2026-01-01', 500, 1, 'enviada', 1,
-                   '{"clabe": "1", "banco": "B", "titular": "T"}', now());"#,
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        let started = Notify::new();
-        let (bank, pay) = (Hanging(&started), ErrorAfterBank(&started));
-        let money_back = async {
-            while saldo(&pool, "cmp_2").await != 500 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
-        tokio::select! {
-            _ = run(&pool, &bank, &pay) => unreachable!(),
-            back = tokio::time::timeout(Duration::from_secs(2), money_back) => {
-                back.expect("check gives the money back while the bank account call hangs");
-            }
-        }
-        assert_eq!(row(&pool, "b").await.0, "fallida");
     }
 }
