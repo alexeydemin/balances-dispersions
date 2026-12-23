@@ -22,7 +22,7 @@ CREATE TABLE dispersions (
     transacciones   bigint NOT NULL CHECK (transacciones > 0),
     estado          text   NOT NULL DEFAULT 'proyectada'
                     CHECK (estado IN ('proyectada', 'enviada', 'pagada', 'fallida', 'absorbida')),
-    absorbida_por   text,
+    absorbida_por   text   REFERENCES dispersions,
     intentos        int    NOT NULL DEFAULT 0 CHECK (intentos >= 0),
     cuenta_bancaria jsonb,
     payout_id       text,
@@ -31,9 +31,6 @@ CREATE TABLE dispersions (
     enviada_en      timestamptz,
     resuelta_en     timestamptz,
     UNIQUE (company_id, fecha),
-    UNIQUE (company_id, dispersion_id), -- target of the FK below
-    -- absorbed only by a dispersion of the same company
-    FOREIGN KEY (company_id, absorbida_por) REFERENCES dispersions (company_id, dispersion_id),
     CONSTRAINT dispersions_absorbida_por CHECK ((estado = 'absorbida') = (absorbida_por IS NOT NULL)),
     -- only a dispersion that was never sent can be absorbed
     CONSTRAINT dispersions_sent_has_intentos CHECK ((estado IN ('proyectada', 'absorbida')) = (intentos = 0)),

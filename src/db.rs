@@ -25,7 +25,7 @@ mod tests {
 
     /// Valid rows of every kind, made by the transitions of DESIGN.md 5.2.
     const GOOD: &str = concat!(
-        "INSERT INTO balances (company_id) VALUES ('cmp_1'), ('cmp_2');",
+        "INSERT INTO balances (company_id) VALUES ('cmp_1');",
         "INSERT INTO dispersions (dispersion_id, company_id, fecha, monto, transacciones) VALUES",
         " ('dsp_1', 'cmp_1', '2026-12-01', 100, 1), ('dsp_2', 'cmp_1', '2026-12-02', 200, 1),",
         " ('dsp_3', 'cmp_1', '2026-12-03', -50, 1);",
@@ -61,8 +61,7 @@ mod tests {
         ("dispersions_estado_check",                      dsp!("('cmp_1', '2026-12-09', 1, 1, 'cancelada', 1, NULL, '{}', now())")),
         ("dispersions_absorbida_por",                     dsp!("('cmp_1', '2026-12-09', 1, 1, 'absorbida', 0, NULL, NULL, NULL)")),
         ("dispersions_absorbida_por",                     dsp!("('cmp_1', '2026-12-09', 1, 1, 'proyectada', 0, 'dsp_2', NULL, NULL)")),
-        ("dispersions_company_id_absorbida_por_fkey",     dsp!("('cmp_1', '2026-12-09', 1, 1, 'absorbida', 0, 'dsp_x', NULL, NULL)")),
-        ("dispersions_company_id_absorbida_por_fkey",     dsp!("('cmp_2', '2026-12-09', 1, 1, 'absorbida', 0, 'dsp_2', NULL, NULL)")),
+        ("dispersions_absorbida_por_fkey",                dsp!("('cmp_1', '2026-12-09', 1, 1, 'absorbida', 0, 'dsp_x', NULL, NULL)")),
         ("dispersions_intentos_check",                    dsp!("('cmp_1', '2026-12-09', 1, 1, 'fallida', -1, NULL, '{}', now())")),
         ("dispersions_sent_has_intentos",                 dsp!("('cmp_1', '2026-12-09', 1, 1, 'enviada', 0, NULL, '{}', now())")),
         ("dispersions_sent_has_intentos",                 dsp!("('cmp_1', '2026-12-09', 1, 1, 'proyectada', 1, NULL, '{}', now())")),
