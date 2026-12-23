@@ -3,7 +3,7 @@
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::QueryRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -83,11 +83,17 @@ pub struct FechaQuery {
 pub async fn dispersions(
     State(pool): State<PgPool>,
     Path(company_id): Path<String>,
-    Query(query): Query<FechaQuery>,
+    query: Result<Query<FechaQuery>, QueryRejection>,
 ) -> Result<Json<Dispersions>, Error> {
+    // Only exact `YYYY-MM-DD`: chrono alone also takes `2026-1-2`.
     let fecha = query
-        .fecha
-        .and_then(|f| NaiveDate::parse_from_str(&f, "%Y-%m-%d").ok())
+        .ok()
+        .and_then(|Query(q)| q.fecha)
+        .and_then(|f| {
+            NaiveDate::parse_from_str(&f, "%Y-%m-%d")
+                .ok()
+                .filter(|d| d.to_string() == f)
+        })
         .ok_or(Error::FechaInvalida)?;
     let dispersiones: Vec<Dispersion> = sqlx::query_as(
         "SELECT dispersion_id, monto, estado, transacciones, creada_en, enviada_en, resuelta_en,
@@ -335,6 +341,8 @@ mod tests {
             "?fecha=2026-02-30",
             "?fecha=02-12-2026",
             "?fecha=2026-12-02T00:00:00",
+            "?fecha=2026-1-2",
+            "?fecha=2026-12-02&fecha=2026-12-03",
             "?dia=2026-12-02",
         ] {
             let got = get(&pool, &format!("/companies/cmp_1/dispersions{query}")).await;
