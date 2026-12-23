@@ -1,6 +1,6 @@
 # Decisions
 
-Decisions where the spec is not explicit, and why. The design itself (architecture, data model, flows, capacity) is in [DESIGN.md](DESIGN.md).
+Decisions where the spec is not explicit, and why. The design itself (architecture, data model, flows, capacity) is in [DESIGN.md](DESIGN.md). Secondary trade-offs, with the options we did not take: [DECISIONS_EXTENDED.md](DECISIONS_EXTENDED.md).
 
 ## Transactions
 
