@@ -16,7 +16,7 @@ Decisions where the spec is not explicit, and why. The design itself (architectu
 
 **One bad item rejects the whole request.** `400` or `409`, and nothing is applied. With a partial apply, the producer would have to find out which items to send again.
 
-**`monto` in a request is a decimal string in pesos.** `"150"`, `"150.5"` or `"150.25"`: up to 2 decimals, above 0, no sign. A JSON number may already be rounded as a float by the sender. Inside the system money is integer centavos (`i64`), never floating point.
+**`monto` in a request is a decimal string in pesos.** `"150"`, `"150.5"` or `"150.25"`: up to 2 decimals, above 0, no sign, at most 1,000,000,000.00, so a balance never comes near the `i64` limit. A JSON number may already be rounded as a float by the sender. Inside the system money is integer centavos (`i64`), never floating point.
 
 **`ultima_transaccion_id` and `actualizado_al`** change with every new transaction of the company, `aplicada` or `rechazada`. A retry of a known transaction does not change them.
 
@@ -80,5 +80,5 @@ Decisions where the spec is not explicit, and why. The design itself (architectu
 
 - If the payout loop panics (for example an overflow of a sum), it stops, and the HTTP API keeps running. Payouts then wait for a restart of the service.
 - Two companies that send the same two new `transaction_id`s at the same moment, in opposite order, can deadlock. PostgreSQL stops one request with `500`, and its retry gets `409`.
-- Every CSV download holds one database connection until it ends. There is no limit on parallel downloads.
+- Every CSV download holds one connection of its own pool of 3 until it ends. A fourth parallel download waits up to 30 s for a free connection, then gets `500`.
 - Old data is never archived, and PostgreSQL is one server without a replica. Both are needed in production and are out of scope.
