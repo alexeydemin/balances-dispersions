@@ -8,10 +8,21 @@ use axum::{
 };
 use sqlx::PgPool;
 
+use crate::{intake, reads, report};
+
 pub fn router(pool: PgPool) -> Router {
     Router::new()
         .route("/health", get(health))
-        .route("/transactions", post(crate::intake::post_transactions))
+        .route("/transactions", post(intake::post_transactions))
+        .route("/companies/{company_id}/balance", get(reads::balance))
+        .route(
+            "/companies/{company_id}/dispersions",
+            get(reads::dispersions),
+        )
+        .route(
+            "/dispersions/{dispersion_id}/report.csv",
+            get(report::report),
+        )
         .with_state(pool)
 }
 
