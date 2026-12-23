@@ -579,7 +579,7 @@ mod tests {
         };
         let repeated = r#"{"transaction_id": "t2", "company_id": "c1", "company_id": "c2", "tipo": "cargo",
             "monto": "1.00", "fecha_creacion": "2026-12-23T10:00:00Z", "fecha_disponibilidad": "2026-12-24"}"#;
-        let mut bodies = vec![
+        let bodies = [
             String::new(),
             "not json".into(),
             "{}".into(),
@@ -614,8 +614,8 @@ mod tests {
             with("fecha_creacion", json!("2026-12-23T10:00:00.123456789Z")),
             with("fecha_creacion", json!("2026-12-23T10:00:00.1234560001Z")),
             with("fecha_creacion", json!("2016-12-31T23:59:60Z")),
+            with("fecha_creacion", json!("2026-12-23")),
         ];
-        bodies.push(with("fecha_creacion", json!("2026-12-23")));
         for body in bodies {
             let got = parse(body.as_bytes());
             assert!(matches!(got, Err(Error::BadRequest(_))), "{body}: {got:?}");
