@@ -169,7 +169,7 @@ Each round:
    1. Get the bank account (5 s timeout, 3 tries). If the answer is 404, or the API fails: not sent in this round, the reason goes to `ultimo_error`, no money is taken.
    2. Freeze, in one DB transaction under the company lock:
       - The newest due `proyectada` dispersion adds the `monto` of the older due ones. If the total is above 0: the older ones become `absorbida` (`absorbida_por` = this one), `saldo_total −= monto`, `estado = enviada`, `intentos += 1`, store the bank account, commit. If not: nothing changes, it waits for more money.
-      - A `fallida` dispersion is sent again the same way with its own transactions. It is never absorbed.
+      - A `fallida` dispersion is sent again the same way with its own transactions. It is never absorbed. Its money went back to the balance and may be spent since (for example by a `devolucion`), so it is sent only if, after the money above, both `saldo_total` and `saldo_disponible` still hold its `monto`. Else it waits for more money; it is never paid in parts.
    3. `POST /payouts` with the key `{dispersion_id}-{intentos}` and the stored request.
 2. **Check.** For each `enviada` dispersion, `GET /payouts/{key}`:
    - `ok`: `pagada`.

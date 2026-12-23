@@ -44,6 +44,8 @@ Decisions where the spec is not explicit, and why. The design itself (architectu
 
 **A failed payout is sent again after the next 01:00.** Its money is back in the balance at once. After the next 01:00 it is sent again on its own (never absorbed), with a new key and the bank account of that moment, because the old account may be the reason of the failure. At most one new attempt per payout day. So a company can get two payouts on one day: the failed one and the new one.
 
+**A failed payout is sent again only if the balance still has its money.** After the failure the money is in the balance, so a `devolucion` may spend it. Without a check, the retry would pay the same money a second time and take the balance below 0. So the retry needs its `monto` in both `saldo_total` and `saldo_disponible`. Both are checked because a future `devolucion` makes `saldo_disponible` bigger. If the money is not there, the retry waits for new sales. It is never paid in parts, so its CSV always matches its `monto`.
+
 **No bank account means not sent.** If the bank accounts API answers `404`, or fails 3 times (5 s timeout each), the dispersion is not sent in this pass, the reason goes to `ultimo_error`, and no money is taken. The next pass tries again.
 
 **`ultimo_error` has business reasons only:** no bank account, the bank accounts API failed, the `motivo` of a refused payout. Short failures of a sent payout, for example a `GET` timeout, go to the log only.

@@ -9,7 +9,7 @@
 use crate::clients::{
     ApiError, BankAccounts, CuentaBancaria, Payments, PayoutEstado, PayoutRequest,
 };
-use crate::domain::{TZ, payout_day};
+use crate::domain::{TZ, payout_day, today};
 use chrono::{DateTime, Days, TimeZone, Utc};
 use futures_util::StreamExt;
 use sqlx::{PgConnection, PgPool, types::Json};
@@ -173,7 +173,7 @@ impl Sent {
 
 /// Freeze: in one DB transaction under the company lock, takes the money of the payouts to send
 /// from the balance and returns them.
-/// - A `fallida` is sent again on its own, never absorbed.
+/// - A `fallida` is sent again on its own, never absorbed, and only while the balance still has its money.
 /// - The newest due `proyectada` takes the older due ones, if their total is above 0. Else nothing
 ///   changes and they wait for more money.
 async fn freeze(
@@ -197,12 +197,29 @@ async fn freeze(
     .fetch_all(&mut *tx)
     .await?;
     let (due, fallidas): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.1 == "proyectada");
-
-    let mut to_send: Vec<_> = fallidas
-        .into_iter()
-        .map(|(id, _, m, t)| (id, m, t))
-        .collect();
     let total: i64 = due.iter().map(|r| r.2).sum();
+
+    // A fallida's money went back to the balance, and it may be spent since, for example by a devolucion.
+    // It is sent again only if the balance still has it after the due money below: in saldo_total and in
+    // saldo_disponible (a future devolucion makes saldo_disponible bigger). Else it waits for more money.
+    let (saldo_total, pendiente): (i64, i64) = sqlx::query_as(
+        "SELECT saldo_total, (SELECT coalesce(sum(monto), 0)::int8 FROM availability_totals
+                              WHERE company_id = $1 AND fecha_disponibilidad > $2)
+         FROM balances WHERE company_id = $1",
+    )
+    .bind(company)
+    .bind(today(now))
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut left = saldo_total.min(saldo_total - pendiente) - total.max(0);
+    let mut to_send = Vec::new();
+    for (id, _, monto, transacciones) in fallidas {
+        if monto <= left {
+            left -= monto;
+            to_send.push((id, monto, transacciones));
+        }
+    }
+
     if let Some(((newest, ..), older)) = due.split_last().filter(|_| total > 0) {
         let older: Vec<String> = older.iter().map(|r| r.0.clone()).collect();
         sqlx::query(
@@ -771,6 +788,57 @@ mod tests {
         assert_eq!(row(&pool, "d23").await, st("pagada", 1000, 7, 2));
         assert_eq!(row(&pool, "d24").await, st("pagada", 40, 1, 1));
         assert_eq!(saldo(&pool, "cmp_1").await, 50);
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
+    async fn a_fallida_waits_until_the_balance_has_its_money(pool: PgPool) {
+        seed(&pool).await;
+        let (bank, pay) = (bank(), FakePayments::default());
+        pay.on_next_posts([OnPost::Answer(PayoutEstado::Error)]);
+        round(&pool, &bank, &pay, &fixed(NIGHT)).await;
+        assert_eq!(row(&pool, "d23").await.0, "fallida");
+        assert_eq!(saldo(&pool, "cmp_1").await, 1050);
+        let more = async |sql: &'static str| sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+
+        // A devolucion of 1000 spends the money that came back: the fallida waits.
+        more(
+            "INSERT INTO dispersions (dispersion_id, company_id, fecha, monto, transacciones)
+                VALUES ('d24', 'cmp_1', '2026-12-24', -1000, 1);
+              UPDATE balances SET saldo_total = saldo_total - 1000 WHERE company_id = 'cmp_1';",
+        )
+        .await;
+        round(&pool, &bank, &pay, &fixed(NEXT_NIGHT)).await;
+        assert_eq!(payouts(&pay).len(), 1);
+        assert_eq!(row(&pool, "d23").await, st("fallida", 1000, 7, 1));
+        assert_eq!(saldo(&pool, "cmp_1").await, 50);
+
+        // 1000 available only on Dec 30 is in saldo_total, not in saldo_disponible: it still waits.
+        more(
+            "UPDATE dispersions SET monto = monto + 1000, transacciones = transacciones + 1
+                WHERE dispersion_id = 'd30';
+              INSERT INTO availability_totals (company_id, fecha_disponibilidad, monto)
+                VALUES ('cmp_1', '2026-12-30', 1000);
+              UPDATE balances SET saldo_total = saldo_total + 1000 WHERE company_id = 'cmp_1';",
+        )
+        .await;
+        round(&pool, &bank, &pay, &fixed(NEXT_NIGHT)).await;
+        assert_eq!(payouts(&pay).len(), 1);
+
+        // 1000 available now: the fallida is sent again, in full.
+        more(
+            "INSERT INTO dispersions (dispersion_id, company_id, fecha, monto, transacciones)
+                VALUES ('d25', 'cmp_1', '2026-12-25', 1000, 1);
+              UPDATE balances SET saldo_total = saldo_total + 1000 WHERE company_id = 'cmp_1';",
+        )
+        .await;
+        round(&pool, &bank, &pay, &fixed(NEXT_NIGHT)).await;
+        assert_eq!(
+            payouts(&pay),
+            [("d23-1".into(), 1000), ("d23-2".into(), 1000)]
+        );
+        assert_eq!(row(&pool, "d23").await, st("pagada", 1000, 7, 2));
+        assert_eq!(saldo(&pool, "cmp_1").await, 1050);
     }
 
     #[sqlx::test]
