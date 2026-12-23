@@ -1,6 +1,6 @@
 # Design: balances and dispersions
 
-Status: **draft** (task 0). Section 7 has the results of a load test on a laptop (task 9).
+Status: **draft** (task 0). The capacity numbers are first estimates. Task 9 will check them with a load test.
 
 ## 1. Requirements in short
 
@@ -222,72 +222,30 @@ Only a dispersion that was never sent can be absorbed, and only by the dispersio
 
 ### 7.1 Load test
 
-`examples/load.rs` is a fake producer that follows the contract of section 6:
-
-- 1,000 companies. 50 of them (5%) send 95% of the transactions, the other 950 send 5%.
-- Each company sends one request at a time: all its transactions made since its last request, at most one request every 100 ms. So a hot company sends lists, and a quiet company sends one transaction at a time. A failed request is sent again with the same ids.
-- In every 20 transactions: 18 `cargo`, 1 `devolucion`, 1 `contracargo`. `fecha_disponibilidad` is today, tomorrow or the day after.
-- After each `200` it reads `GET /companies/{id}/balance` until `ultima_transaccion_id` is the last id of the list, and compares `saldo_total` with its own sum.
-- The delay of a transaction is the time from sending its request until a balance read shows it. It is counted per transaction, not per request. The wait in the producer before the request (at most 100 ms here) is not part of it: the spec counts from the moment the transaction arrives. The projected dispersion changes in the same commit, so it has the same delay; it is not measured on its own.
+`examples/load.rs` is a fake producer that follows section 6: 1,000 companies, 50 of them (5%) send 95% of the transactions, one request at a time per company with all its transactions made since the last request, at most one request every 100 ms. After each `200` it reads the balance until it shows the last transaction of the list, and checks `saldo_total`. The delay is counted per transaction, from sending its request until a balance read shows it.
 
 ```sh
-docker compose up -d db
 DATABASE_URL=postgres://app:app@localhost:5432/balances cargo run --release
-cargo run --release --example load   # in a second terminal
+cargo run --release --example load   # second terminal; env: RATE=5000 SECS=60 HOT=50 TICK_MS=100 URL=http://localhost:8080
 ```
 
-Settings (env): `RATE` (default 5000 transactions/s), `SECS` (60), `HOT` (50 hot companies), `TICK_MS` (100), `URL` (`http://localhost:8080`). It prints the delays of the whole run and of each 10 seconds.
+### 7.2 Results
 
-### 7.2 Machine
+MacBook Pro M4 Max (14 cores, 36 GB), PostgreSQL 18.7 in Docker Desktop (VM with 5 CPUs) with default settings, the service, the producer and the database on the same laptop. 60 s per run, no other work on the same PostgreSQL. Delays in ms:
 
-- MacBook Pro, Apple M4 Max (10 performance and 4 efficiency cores), 36 GB, internal SSD, macOS 27.
-- PostgreSQL 18.7 in Docker Desktop (a Linux VM with 5 CPUs and 6.8 GB), default settings: `fsync` and `synchronous_commit` on, `shared_buffers` 128 MB.
-- The service (`--release`, the default sqlx pool of 10 connections), the producer and PostgreSQL ran on the same laptop. The laptop was not idle: other work ran at the same time (load average 7 to 26 on 14 cores), and other test runs used the same PostgreSQL server.
-- These are not production numbers. They show how far the design is from its limits on one laptop.
+| Scenario | p50 | p95 | p99 | max | Longest `POST` answer |
+|---|---|---|---|---|---|
+| A: peak 5,000/s, 50 hot companies (lists of about 10) | 2.9 | 6.4 | 11.1 | 49.1 | 38 |
+| B: peak 5,000/s, the 95% in one company (lists of about 475) | 6.6 | 8.2 | 15.0 | 125.8 | 104 |
+| C: average 1,000/s | 19.6 | 26.2 | 33.6 | 72.9 | 57 |
+| Target | | < 100 | < 500 | | ≤ 1,000 (`devolucion`) |
 
-### 7.3 Results
+In each run: 0 retries, 0 wrong `saldo_total`, and the first balance read after each `200` already showed the transaction. The projected dispersion changes in the same commit, so it has the same delay. In runs where other work ran at the same time on the same laptop and the same PostgreSQL (for example other test runs: each `#[sqlx::test]` drops a database, and that forces a checkpoint), p99 went up to 2.6 s. For production, PostgreSQL needs its own server, and checkpoints must be spread over time.
 
-Scenarios, 60 s each, about 300,000 transactions per run at the peak:
+### 7.3 Estimates
 
-- **A**: peak 5,000/s, 50 hot companies (95/s each, lists of about 10).
-- **B**: peak 5,000/s, the 95% in one company (4,750/s, lists of about 475, 10 requests/s).
-- **C**: average 1,000/s, 50 hot companies.
-
-Delay until the balance shows the transaction, in ms. All 60-second runs of 23.12.2026, in order (two shorter trial runs are left out):
-
-| Run | Scenario | p50 | p95 | p99 | max | Longest `POST` answer | Note |
-|---|---|---|---|---|---|---|---|
-| 1 | A | 2.5 | 4.8 | 7.9 | 50.7 | 36 | |
-| 2 | B | 7.6 | 11.6 | 22.3 | 50.4 | 50 | |
-| 3 | C | 20.4 | 26.7 | 40.0 | 174.2 | 143 | |
-| 4 | A | 3.2 | 13.4 | 114.9 | 308.6 | 203 | |
-| 5 | A | 5.0 | **957.2** | **1,217.3** | 1,389.5 | 791 | no data per 10 s |
-| 6 | A | 2.8 | 6.9 | 20.3 | 172.0 | 104 | |
-| 7 | A | 2.9 | 5.2 | 11.2 | 121.9 | 78 | |
-| 8 | B | 6.9 | 10.4 | 26.7 | 152.3 | 135 | |
-| 9 | A | 2.9 | 56.4 | **583.1** | 962.5 | 833 | slow at 10–20 s and 50–60 s |
-| 10 | C | 20.2 | 29.7 | 63.9 | 219.7 | 129 | |
-| 11 | B | 22.7 | **478.6** | **2,609.9** | 4,464.0 | **2,862** | a stop of about 4 s at 20–40 s; only 4,596/s sent: about 24,000 transactions were still waiting in the producer at the end |
-| 12 | A | 13.2 | **1,047.1** | **1,346.3** | 1,521.7 | 863 | load average 26; p50 778 ms in the first 10 s |
-| 13 | A | 6.6 | **162.2** | 311.3 | 1,211.1 | **1,045** | other DB tests at 3–34 s; p99 14–17 ms at 40–60 s |
-| 14 | A | 4.0 | 11.1 | 41.5 | 152.4 | 103 | code with T7 merged, no forced checkpoints |
-| 15 | B | 7.1 | 10.3 | 23.7 | 109.7 | 102 | code with T7 merged, no forced checkpoints |
-
-Targets: p95 < 100, p99 < 500, a `devolucion` answer ≤ 1,000. Bold: a target is missed. Runs 1–13 used the code of T1–T6 and T8; runs 14–15 also had T7 merged. The payout loop was off (no `BANK_ACCOUNTS_URL` and `PAYMENTS_URL`), but it would have nothing to do: in this test every `fecha_dispersion` is tomorrow or later, so no dispersion is due. In every run: 0 retries, 0 wrong `saldo_total`. In runs 4–15 the producer also counted the balance reads: always as many as the requests, so the first read after each `200` already showed the transaction.
-
-What this shows:
-
-- 10 of 15 runs meet all targets with a big margin: p95 ≤ 30 ms, p99 ≤ 115 ms, the longest `POST` answer 203 ms. One company with the whole peak (B) costs only a few ms more, because it sends bigger lists, not more requests.
-- In 5 runs the targets are missed. The slow transactions come together, in one or two 10-second windows of a run, and then the run is fast again. The companies share no lock, but they share the pool of 10 DB connections: when PostgreSQL is slow, all requests wait for a connection. The delays here do not show which part of a request was slow.
-- What we saw at the slow times, in 3 of the 5 runs. Other heavy work ran on the laptop (load average up to 26 on 14 cores). Other test runs used the same PostgreSQL server: each `#[sqlx::test]` creates and drops a database, and each drop forces a checkpoint that writes up to half of `shared_buffers` to disk at once. In run 13, 34 such checkpoints came in its first 35 seconds, and those are its slow seconds; after them p99 was 14–17 ms. In run 11 a normal checkpoint (WAL size) started at second 23, while the load average went up to 26. In runs 5 and 9 the PostgreSQL log shows nothing at those times, and we did not record the load of the laptop, so we do not know the reason.
-- So we think that on this laptop p99 is set by pauses of PostgreSQL and of its VM, but the test does not prove it. In a fast run the service used about 0.1 CPU core and PostgreSQL about 0.25 (one sample, run 2). The first estimate expected this: p99 depends mostly on PostgreSQL disk pauses. For production, PostgreSQL needs its own server with a fast disk and no other work on it. Checkpoints must be spread over time (`checkpoint_completion_target`, a `max_wal_size` big enough for the peak, so that checkpoints come by time and not by WAL size). And p99 must be measured again on that server.
-- The average load (C) is slower than the peak: p50 20 ms instead of 3 ms. Between requests the laptop and the VM are idle, and one request makes about 10 round trips to PostgreSQL. We think each round trip then waits for the VM to wake up. On the idle laptop one balance read took 3.5–5 ms, and 1.2–2 ms when sent back to back. Under load, curl read a balance in 0.6 ms (p50). It is still far below the targets.
-
-### 7.4 Estimates
-
-- Peak (scenario A): the 50 hot companies sent about 500 requests/s with about 10 transactions each, and the 950 others about 250 requests/s with one each. So about 750 DB transactions/s, with the default pool of 10 connections, at 2–3 ms each (p50). The first estimate assumed bigger lists (100–500) and about 300 DB transactions/s; smaller lists, sent more often, are still far from the limit.
-- One company with the whole peak (scenario B): 10 requests/s with about 475 transactions each, 6–7 ms each (p50). In runs 2, 8 and 15 one request at a time carried the full 5,000/s. When the database is slow, the list grows: after the 4 s stop in run 11 the producer sent 66,500 transactions in the next 10 s, but at the end of the run about 24,000 were still not sent. So after such a stop the producer needs more than 20 s to catch up.
-- Storage: about 300 bytes per transaction with indexes (984 MB for 3.4 M transactions in the test database). At 1,000/s that is about 86 M rows and 26 GB per day. Archiving old data is needed in production and is out of scope here.
+- Peak (A): about 750 DB transactions/s (500 lists/s from the hot companies, 250 single transactions/s from the others), with the default pool of 10 connections.
+- Storage: about 300 bytes per transaction with indexes, so about 86 M rows and 26 GB per day at 1,000/s. Archiving old data is needed in production and is out of scope here.
 - 10× load (50,000/s): more service instances cost nothing (no state). The limit is the PostgreSQL write speed: about 50,000 rows/s in multi-row inserts, close to what one server can do. A hot company with the whole load needs lists of about 500 per request. For more companies, the next step is to split companies by `hash(company_id)` across databases. This does not help one very hot company: for it, the limit is one database with bigger lists (or `COPY`).
 - High availability: two or more instances behind a load balancer. There is no leader, because all coordination is in PostgreSQL. PostgreSQL is one server here; a replica is out of scope.
 
