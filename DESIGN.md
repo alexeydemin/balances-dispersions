@@ -218,13 +218,34 @@ Only a dispersion that was never sent can be absorbed, and only by the dispersio
 - Order: we process the transactions of a company in the order they arrive. Do not send a new request for a company before you get the answer to the previous one. When a company sends a lot, put many transactions in one request.
 - Why lists: one by one, with about 10 ms per answer, a company can send only about 100 transactions per second. The peak needs up to 5,000.
 
-## 7. Capacity (first estimate)
+## 7. Capacity
 
-- Peak: 5,000 transactions/s. 95% come from about 50 companies that send lists (for example 100–500 per request): about 10–50 DB transactions/s. The other 5% (about 250/s) come from 950 companies, often one per request: about 250 DB transactions/s.
-- One DB transaction (lock, one select, one multi-row insert, a few upserts) takes about 2–5 ms on SSD. About 300 DB transactions/s with a pool of 20–50 connections is far from the limit of one PostgreSQL.
-- Balance delay = request time, about 5–10 ms in the normal case. p99 depends mostly on PostgreSQL disk pauses. The budget is 500 ms. The projected dispersion changes in the same commit, so it has the same delay.
-- One company with the whole peak: 5,000/s with one request at a time needs about 50 transactions per request at 10 ms. Lists of 100–500 leave a big margin.
-- Storage: about 86 M rows per day, about 15–25 GB per day with indexes. Archiving old data is needed in production and is out of scope here.
+### 7.1 Load test
+
+`examples/load.rs` is a fake producer that follows section 6: 1,000 companies, 50 of them (5%) send 95% of the transactions, one request at a time per company with all its transactions made since the last request, at most one request every 100 ms. After each `200` it reads the balance until it shows the last transaction of the list, and checks `saldo_total`. The delay is counted per transaction, from sending its request until a balance read shows it.
+
+```sh
+DATABASE_URL=postgres://app:app@localhost:5432/balances cargo run --release
+cargo run --release --example load   # second terminal; env: RATE=5000 SECS=60 HOT=50 TICK_MS=100 URL=http://localhost:8080
+```
+
+### 7.2 Results
+
+MacBook Pro M4 Max (14 cores, 36 GB), PostgreSQL 18.7 in Docker Desktop (VM with 5 CPUs) with default settings, the service, the producer and the database on the same laptop. 60 s per run, no other work on the same PostgreSQL. Delays in ms:
+
+| Scenario | p50 | p95 | p99 | max | Longest `POST` answer |
+|---|---|---|---|---|---|
+| A: peak 5,000/s, 50 hot companies (lists of about 10) | 2.9 | 6.4 | 11.1 | 49.1 | 38 |
+| B: peak 5,000/s, the 95% in one company (lists of about 475) | 6.6 | 8.2 | 15.0 | 125.8 | 104 |
+| C: average 1,000/s | 19.6 | 26.2 | 33.6 | 72.9 | 57 |
+| Target | | < 100 | < 500 | | ≤ 1,000 (`devolucion`) |
+
+In each run: 0 retries, 0 wrong `saldo_total`, and the first balance read after each `200` already showed the transaction. The projected dispersion changes in the same commit, so it has the same delay. In runs where other work ran at the same time on the same laptop and the same PostgreSQL (for example other test runs: each `#[sqlx::test]` drops a database, and that forces a checkpoint), p99 went up to 2.6 s. For production, PostgreSQL needs its own server, and checkpoints must be spread over time.
+
+### 7.3 Estimates
+
+- Peak (A): about 750 DB transactions/s (500 lists/s from the hot companies, 250 single transactions/s from the others), with the default pool of 10 connections.
+- Storage: about 300 bytes per transaction with indexes, so about 86 M rows and 26 GB per day at 1,000/s. Archiving old data is needed in production and is out of scope here.
 - 10× load (50,000/s): more service instances cost nothing (no state). The limit is the PostgreSQL write speed: about 50,000 rows/s in multi-row inserts, close to what one server can do. A hot company with the whole load needs lists of about 500 per request. For more companies, the next step is to split companies by `hash(company_id)` across databases. This does not help one very hot company: for it, the limit is one database with bigger lists (or `COPY`).
 - High availability: two or more instances behind a load balancer. There is no leader, because all coordination is in PostgreSQL. PostgreSQL is one server here; a replica is out of scope.
 
