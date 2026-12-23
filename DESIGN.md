@@ -193,7 +193,7 @@ Only a dispersion that was never sent can be absorbed, and only by the dispersio
 ## 6. Producer contract (short version)
 
 - HTTP + JSON. `POST /transactions` takes a list of one or more transactions, in order.
-- Each item is an object: `transaction_id` and `company_id` (strings of 1 to 255 bytes, no NUL), `tipo` (`cargo`, `devolucion` or `contracargo`), `monto` (a string, section 8), `fecha_creacion` (RFC 3339 with an offset, at most microseconds, no leap second `:60`), `fecha_disponibilidad` (`YYYY-MM-DD`).
+- Each item is an object: `transaction_id` and `company_id` (strings of 1 to 255 bytes, no NUL), `tipo` (`cargo`, `devolucion` or `contracargo`), `monto` (a string, section 8), `fecha_creacion` (RFC 3339 with an offset; stored with microseconds), `fecha_disponibilidad` (`YYYY-MM-DD`).
 - Answers:
   - `200` with one result per item, in the same order: `{"transaction_id": …, "estado": "aplicada"}` or `{"transaction_id": …, "estado": "rechazada", "motivo": "saldo_insuficiente"}`. A rejection is a business result, not an error.
   - `400`: an item is invalid. `409`: an item has a known `transaction_id` with different data. In both cases nothing is applied. Do not retry the same request.

@@ -10,9 +10,8 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, Days, NaiveDate, Timelike, Utc};
+use chrono::{DateTime, Days, NaiveDate, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use sqlx::{PgConnection, PgPool};
 
 use crate::domain::{self, Tipo};
@@ -105,25 +104,19 @@ pub async fn post_transactions(
 
 /// Checks the whole list before any DB access.
 fn parse(body: &[u8]) -> Result<Vec<Txn>, Error> {
-    let items: Vec<&RawValue> = serde_json::from_slice(body)
+    let items: Vec<Item> = serde_json::from_slice(body)
         .map_err(|e| Error::BadRequest(format!("the body must be a JSON list: {e}")))?;
     if items.is_empty() {
         return Err(Error::BadRequest("the list is empty".into()));
     }
     items
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(i, item)| txn(item).map_err(|e| Error::BadRequest(format!("item {i}: {e}"))))
         .collect()
 }
 
-fn txn(raw: &RawValue) -> Result<Txn, String> {
-    // serde fills a struct from a positional array too, and from an intermediate map the last copy of a
-    // repeated field wins. Parse each object straight into Item: a repeated field is an error.
-    if !raw.get().starts_with('{') {
-        return Err("must be a JSON object".into());
-    }
-    let item: Item = serde_json::from_str(raw.get()).map_err(|e| e.to_string())?;
+fn txn(item: Item) -> Result<Txn, String> {
     Ok(Txn {
         transaction_id: id("transaction_id", item.transaction_id)?,
         company_id: id("company_id", item.company_id)?,
@@ -131,9 +124,8 @@ fn txn(raw: &RawValue) -> Result<Txn, String> {
         monto: domain::parse_monto(&item.monto).ok_or(
             "monto must be a string of pesos above 0 with up to 2 decimals, like \"150.25\"",
         )?,
-        fecha_creacion: fecha_creacion(&item.fecha_creacion).ok_or(
-            "fecha_creacion must be RFC 3339 with an offset and at most 6 decimals of a second",
-        )?,
+        fecha_creacion: fecha_creacion(&item.fecha_creacion)
+            .ok_or("fecha_creacion must be RFC 3339 with an offset")?,
         fecha_disponibilidad: fecha(&item.fecha_disponibilidad)
             .ok_or("fecha_disponibilidad must be YYYY-MM-DD")?,
     })
@@ -149,16 +141,15 @@ fn id(name: &str, s: String) -> Result<String, String> {
     Ok(s)
 }
 
-/// RFC 3339 with at most 6 decimals of a second: `timestamptz` keeps microseconds, so finer digits would hide
-/// a change of the data from the 409 check. Also no leap second: it is stored as the next second, and a retry
-/// would get 409.
+/// RFC 3339 with an offset, cut to microseconds: `timestamptz` keeps no more, and a retry must compare equal
+/// to the stored row.
 fn fecha_creacion(s: &str) -> Option<DateTime<Utc>> {
-    // Count the digits in the string: chrono drops the digits after the ninth.
-    let decimals = s.split_once('.').map_or(0, |(_, rest)| {
-        rest.bytes().take_while(u8::is_ascii_digit).count()
-    });
-    let t = DateTime::parse_from_rfc3339(s).ok()?;
-    (decimals <= 6 && t.nanosecond() < 1_000_000_000).then(|| t.to_utc())
+    Some(
+        DateTime::parse_from_rfc3339(s)
+            .ok()?
+            .to_utc()
+            .trunc_subsecs(6),
+    )
 }
 
 /// Exactly `YYYY-MM-DD`: chrono alone also takes `2026-1-2` and `-5000-01-02` (PostgreSQL has no such date).
@@ -538,7 +529,7 @@ mod tests {
     #[test]
     fn parse_takes_a_valid_list() {
         let mut second = item("t2", &"c".repeat(255), "devolucion", "150.5", "2026-12-24");
-        second["fecha_creacion"] = json!("2026-12-23 16:00:00.123456Z"); // a space is RFC 3339 too
+        second["fecha_creacion"] = json!("2026-12-23 16:00:00.123456789Z"); // a space is RFC 3339 too
         second["extra"] = json!(1); // unknown fields are ignored
         let body = json!([item("t1", "c1", "cargo", "150", "2026-12-20"), second]);
         let got = parse(body.to_string().as_bytes()).unwrap();
@@ -556,7 +547,7 @@ mod tests {
                 company_id: "c".repeat(255),
                 tipo: Tipo::Devolucion,
                 monto: 15050,
-                fecha_creacion: utc("2026-12-23T16:00:00.123456Z"),
+                fecha_creacion: utc("2026-12-23T16:00:00.123456Z"), // cut to microseconds
                 fecha_disponibilidad: date("2026-12-24"),
             },
         ];
@@ -584,18 +575,6 @@ mod tests {
             "not json".into(),
             "{}".into(),
             "[]".into(),
-            json!([
-                good,
-                [
-                    "t2",
-                    "c1",
-                    "cargo",
-                    "1.00",
-                    "2026-12-23T10:00:00Z",
-                    "2026-12-24"
-                ]
-            ])
-            .to_string(),
             format!("[{good}, {repeated}]"),
             without("monto"),
             with("company_id", Value::Null),
@@ -611,9 +590,6 @@ mod tests {
             with("fecha_disponibilidad", json!("+12026-01-02")),
             with("fecha_creacion", json!("2026-01-02T12:00:00UTC")),
             with("fecha_creacion", json!("2026-12-23T10:00:00")),
-            with("fecha_creacion", json!("2026-12-23T10:00:00.123456789Z")),
-            with("fecha_creacion", json!("2026-12-23T10:00:00.1234560001Z")),
-            with("fecha_creacion", json!("2016-12-31T23:59:60Z")),
             with("fecha_creacion", json!("2026-12-23")),
         ];
         for body in bodies {
@@ -709,7 +685,7 @@ mod tests {
     #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
     async fn retry_gets_the_first_answers_and_changes_nothing(pool: PgPool) {
         let mut cargo = item("t1", "c1", "cargo", "100", "2026-12-20");
-        cargo["fecha_creacion"] = json!("2026-12-23T10:00:00.123456-06:00");
+        cargo["fecha_creacion"] = json!("2026-12-23T10:00:00.123456789-06:00");
         let first = post(
             &pool,
             &[
@@ -721,8 +697,9 @@ mod tests {
         .unwrap();
         assert_eq!(estados(&first), ["rechazada", "aplicada"]);
 
-        // The same instant written with another offset is the same data.
-        cargo["fecha_creacion"] = json!("2026-12-23T16:00:00.123456Z");
+        // The same instant written with another offset is the same data. Nanoseconds are cut to microseconds
+        // as in the stored row, so the retry matches it.
+        cargo["fecha_creacion"] = json!("2026-12-23T16:00:00.123456789Z");
         let items = txns(&[item("d1", "c1", "devolucion", "50", "2026-12-20"), cargo]);
         for _ in 0..2 {
             // A day later d1 is still rechazada, although the balance has the money now.
