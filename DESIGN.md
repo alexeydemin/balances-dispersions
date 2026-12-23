@@ -149,7 +149,7 @@ We set `fecha_dispersion` on insert, so payouts never need a mass `UPDATE` of mi
 
 ### 5.2 Payouts
 
-One loop runs every minute. Several instances may run it at the same time: every change is a conditional update under the company lock, and the payment key prevents a second payment. A missed 01:00 or a crash needs no special case: the next round does the work.
+Two loops run every minute: **send** and **check**. They run separately, so a slow bank accounts API never delays the check of sent payouts. Each loop handles up to 16 companies or payouts at the same time. Several instances may run them at the same time: every change is a conditional update under the company lock, and the payment key prevents a second payment. Every change reads the clock after it takes the lock, so P, the last 01:00 and `enviada_en` are those of the moment of the change, also when a pass starts before 01:00 and ends after it. A missed 01:00 or a crash needs no special case: the next pass does the work.
 
 ```mermaid
 stateDiagram-v2
@@ -163,10 +163,10 @@ stateDiagram-v2
   fallida --> enviada: after the next 1 AM, new attempt with a new key
 ```
 
-Each round:
+The loops:
 
 1. **Send.** For each company whose due `proyectada` dispersions add up to more than 0, or that has a `fallida` one whose last attempt (`enviada_en`) was before the last 01:00:
-   1. Get the bank account (timeout, a few retries). If the answer is 404, or the API fails: not sent in this round, the reason goes to `ultimo_error`, no money is taken.
+   1. Get the bank account (5 s timeout, 3 tries). If the answer is 404, or the API fails: not sent in this round, the reason goes to `ultimo_error`, no money is taken.
    2. Freeze, in one DB transaction under the company lock:
       - The newest due `proyectada` dispersion adds the `monto` of the older due ones. If the total is above 0: the older ones become `absorbida` (`absorbida_por` = this one), `saldo_total −= monto`, `estado = enviada`, `intentos += 1`, store the bank account, commit. If not: nothing changes, it waits for more money.
       - A `fallida` dispersion is sent again the same way with its own transactions. It is never absorbed.
@@ -177,7 +177,7 @@ Each round:
    - `no_encontrado`: `POST` again with the same key and the stored request.
    - `en_proceso`, or anything else: ask again in the next round.
 
-The answer to a `POST` is used the same way, but an `error` from `POST` is checked with `GET` first. Money goes back only when `GET` answers `error`. Every result is applied in one DB transaction under the company lock, and only if the dispersion is still `enviada` with the same `intentos`. A late answer for an old attempt changes nothing.
+The answer to a `POST` is used the same way, but an `error` from `POST` is checked with `GET` first. Money goes back only when `GET` answers `error`. Every result is applied in one DB transaction under the company lock, and only if the dispersion is still `enviada` with the same `intentos`. A late answer for an old attempt changes nothing. A `POST` answer also stores its `payout_id`, and the `motivo` of an `error` in `ultimo_error`, for the same attempt, also when `check` already resolved it. This never changes the `estado` or the money.
 
 Only a dispersion that was never sent can be absorbed, and only by the dispersion that is sent. This is one level only: a sent set of transactions never changes, and nothing is absorbed twice. The transaction rows do not change.
 
