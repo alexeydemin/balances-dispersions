@@ -20,6 +20,9 @@ services:
     init: true
     environment:
       DATABASE_URL: postgres://app:app@db:5432/balances
+      # The payout loop runs only when both are set, for example BANK_ACCOUNTS_URL=http://host:9000
+      BANK_ACCOUNTS_URL: ${BANK_ACCOUNTS_URL:-}
+      PAYMENTS_URL: ${PAYMENTS_URL:-}
     ports:
       - "8080:8080"
     depends_on:
