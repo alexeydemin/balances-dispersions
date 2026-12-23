@@ -97,8 +97,10 @@ dependencies = [
  "axum",
  "chrono",
  "chrono-tz",
+ "futures-util",
  "sqlx",
  "tokio",
+ "tower",
 ]
 
 [[package]]

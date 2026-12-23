@@ -185,10 +185,13 @@ Only a dispersion that was never sent can be absorbed, and only by the dispersio
 
 `GET /dispersions/{dispersion_id}/report.csv`
 
-- It streams rows from a database cursor (chunked HTTP). Nothing is loaded fully in memory.
-- Rows: transactions with `fecha_dispersion` equal to the day of this dispersion, or to the day of a dispersion with `absorbida_por` = this one. Ordered by `(fecha_dispersion, seq)`, which follows the index.
+- Columns: `transaction_id,tipo,monto,fecha_creacion,fecha_disponibilidad`. `monto` is in pesos with 2 decimals. `fecha_creacion` is in Mexico City time with its offset. A `transaction_id` with a comma, a quote or a line break is put in quotes (RFC 4180).
+- It streams rows from a database cursor (chunked HTTP), 1,000 rows per `FETCH`. Nothing is loaded fully in memory: while it sent 2 million rows (133 MB), the service process stayed at about 10 MB.
+- Rows: transactions with `fecha_dispersion` equal to the day of this dispersion, or to the day of a dispersion with `absorbida_por` = this one. Ordered by `(fecha_dispersion, seq)`. The days are passed as a list (`fecha_dispersion = ANY($2)`), so PostgreSQL reads the index in this order and does not sort. With a subquery instead of the list, it sorts all rows first.
 - `monto` in the CSV has a sign: `cargo` is positive, `devolucion` and `contracargo` are negative.
-- After the freeze, the set never changes, so the sum of `monto` always equals the dispersion `monto`. For a `proyectada` dispersion the report is a snapshot: the dispersion row and the transaction rows are read in one `REPEATABLE READ` transaction.
+- After the freeze, the set never changes, so the sum of `monto` always equals the dispersion `monto`. The dispersion row and the transaction rows are read in one `REPEATABLE READ, READ ONLY` transaction. The answer has the `monto` and `transacciones` of that row in the headers `x-dispersion-monto` and `x-dispersion-transacciones`. So for a `proyectada` dispersion the report is a snapshot, and its sum equals the header even if new transactions come during the download.
+- Answers: `200` with the CSV. `404`: unknown `dispersion_id`. `500`: database error before the first byte. A database error later closes the connection without the last chunk, so a cut file never looks complete.
+- A download holds one database connection until it ends.
 
 ## 6. Producer contract (short version)
 
