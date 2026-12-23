@@ -3,8 +3,17 @@
 use axum::{Router, extract::State, http::StatusCode, routing::get};
 use sqlx::PgPool;
 
+use crate::reads;
+
 pub fn router(pool: PgPool) -> Router {
-    Router::new().route("/health", get(health)).with_state(pool)
+    Router::new()
+        .route("/health", get(health))
+        .route("/companies/{company_id}/balance", get(reads::balance))
+        .route(
+            "/companies/{company_id}/dispersions",
+            get(reads::dispersions),
+        )
+        .with_state(pool)
 }
 
 /// 200 when the database answers, else 503.

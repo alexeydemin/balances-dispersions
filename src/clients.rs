@@ -174,7 +174,7 @@ struct PostBody<'a> {
 }
 
 /// Centavos as a JSON number in pesos with 2 decimals: 800000 is `8000.00`. No floating point.
-fn pesos(centavos: i64) -> Box<RawValue> {
+pub(crate) fn pesos(centavos: i64) -> Box<RawValue> {
     RawValue::from_string(crate::domain::pesos(centavos)).expect("a JSON number")
 }
 
