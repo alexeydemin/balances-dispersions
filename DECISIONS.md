@@ -10,9 +10,9 @@ Decisions where the spec is not explicit, and why. The design itself (architectu
 
 **Order means arrival order inside one company.** Transactions of one company are decided one after another, under the lock of its balance row, in list order. Different companies do not wait for each other. The producer sends the next request of a company only after the answer to the previous one.
 
-**A `devolucion` is applied only if the balance stays at 0 or more.** The spec says "only if there is a positive balance". We read it as `saldo_total − monto ≥ 0`: a refund never makes the balance negative, and a refund that brings it to exactly 0 is applied. We check `saldo_total`, all the money we hold for the company, available or pending. A refund paid from pending money makes a later payout smaller.
+**A `devolucion` is applied only if the balance stays at 0 or more.** The spec says "only if there is a positive balance". We read it as `saldo_total − monto ≥ 0` at the moment the refund is decided, so a refund that brings the balance to exactly 0 is applied. We check `saldo_total`, all the money we hold for the company, available or pending. A refund paid from pending money makes a later payout smaller.
 
-**A `contracargo` can make the balance negative.** The spec says it always applies. The debt is taken from later payouts (see "Payouts").
+**The balance can become negative.** A `contracargo` always applies, as the spec says. A `devolucion` with a future `fecha_disponibilidad` can lead to it too: it is in a later dispersion, so the earlier money may be paid out first. We still pay by date, and the debt is taken from later payouts (see "Dispersions").
 
 **`transaction_id` is the idempotency key.** A known id with the same data gets its first answer again, also a `rechazada`, and nothing changes. A known id with different data is a producer bug: `409`, because guessing which data is right could lose money. Same data means the same `company_id`, `tipo`, `monto`, `fecha_disponibilidad` and the same instant of `fecha_creacion` (stored with microseconds, as PostgreSQL keeps it; the offset may differ).
 
