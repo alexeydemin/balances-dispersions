@@ -10,7 +10,9 @@ use sqlx::PgPool;
 
 use crate::{intake, reads, report};
 
-pub fn router(pool: PgPool) -> Router {
+/// `reports` is a separate small pool for CSV downloads: a download holds its connection until it
+/// ends, so slow downloads must not take the connections of transactions, reads and payouts.
+pub fn router(pool: PgPool, reports: PgPool) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/transactions", post(intake::post_transactions))
@@ -19,11 +21,15 @@ pub fn router(pool: PgPool) -> Router {
             "/companies/{company_id}/dispersions",
             get(reads::dispersions),
         )
-        .route(
-            "/dispersions/{dispersion_id}/report.csv",
-            get(report::report),
-        )
         .with_state(pool)
+        .merge(
+            Router::new()
+                .route(
+                    "/dispersions/{dispersion_id}/report.csv",
+                    get(report::report),
+                )
+                .with_state(reports),
+        )
 }
 
 /// 200 when the database answers, else 503.

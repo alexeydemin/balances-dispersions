@@ -3,8 +3,13 @@ use std::error::Error;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+    let db = std::env::var("DATABASE_URL")?;
+    let pool = sqlx::PgPool::connect(&db).await?;
     sqlx::migrate!().run(&pool).await?;
+    let reports = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(3)
+        .connect(&db)
+        .await?;
 
     let url = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     match (url("BANK_ACCOUNTS_URL"), url("PAYMENTS_URL")) {
@@ -19,6 +24,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
     println!("listening on {}", listener.local_addr()?);
-    axum::serve(listener, balances::api::router(pool)).await?;
+    axum::serve(listener, balances::api::router(pool, reports)).await?;
     Ok(())
 }

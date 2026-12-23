@@ -10,7 +10,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, Days, NaiveDate, SubsecRound, Utc};
+use chrono::{DateTime, NaiveDate, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 
@@ -245,16 +245,6 @@ async fn apply(
             (txn, estado == "aplicada")
         })
         .collect();
-    // Days whose dispersion is no longer proyectada. A dispersion is due when its fecha < P, so this is
-    // possible only if a clock went back.
-    let closed: Vec<(String, NaiveDate)> = sqlx::query_as(
-        "SELECT company_id, fecha FROM dispersions
-         WHERE company_id = ANY($1) AND fecha >= $2 AND estado <> 'proyectada'",
-    )
-    .bind(&companies)
-    .bind(payout_day)
-    .fetch_all(&mut *tx)
-    .await?;
 
     // The first answer for each id: the stored ones, then each new one as soon as it is decided.
     let mut first: HashMap<&str, (&Txn, bool)> = stored
@@ -278,14 +268,7 @@ async fn apply(
                     .expect("the balance row is locked");
                 let fecha_dispersion = domain::decide(t.tipo, t.monto, *saldo).map(|delta| {
                     *saldo += delta;
-                    let mut fecha = t.fecha_disponibilidad.max(payout_day);
-                    while closed
-                        .iter()
-                        .any(|(c, f)| *c == t.company_id && *f == fecha)
-                    {
-                        fecha = fecha + Days::new(1);
-                    }
-                    fecha
+                    t.fecha_disponibilidad.max(payout_day)
                 });
                 new.push((t, fecha_dispersion));
                 first.insert(&t.transaction_id, (t, fecha_dispersion.is_some()));
@@ -392,8 +375,9 @@ async fn write(
     .execute(&mut *conn)
     .await?;
 
-    // Only a proyectada dispersion may change. The closed days were skipped above under the lock, so a miss
-    // here is a bug: fail and roll back rather than change a sent payout.
+    // Only a proyectada dispersion may change. A dispersion is due when its fecha < P, so a sent one is hit only
+    // if a clock went back or the clocks of two instances disagree around 01:00. Then fail and roll back rather
+    // than change a sent payout: the producer retries, and the retry applies once P has moved on.
     let changed = sqlx::query(
         "INSERT INTO dispersions (company_id, fecha, monto, transacciones)
          SELECT * FROM UNNEST($1::text[], $2::date[], $3::int8[], $4::int8[])
@@ -898,36 +882,26 @@ mod tests {
 
     #[sqlx::test]
     #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
-    async fn a_day_whose_dispersion_is_sent_is_skipped(pool: PgPool) {
+    async fn a_sent_day_fails_the_request_and_applies_nothing(pool: PgPool) {
+        // Possible only if a clock went back: the dispersion of P is already sent.
         sqlx::raw_sql(
             "INSERT INTO balances (company_id) VALUES ('c1');
              INSERT INTO dispersions (company_id, fecha, monto, transacciones, estado, intentos,
                  cuenta_bancaria, enviada_en)
-             VALUES ('c1', '2026-12-24', 100, 1, 'enviada', 1, '{}', now()),
-                    ('c1', '2026-12-25', 100, 1, 'enviada', 1, '{}', now())",
+             VALUES ('c1', '2026-12-24', 100, 1, 'enviada', 1, '{}', now())",
         )
         .execute(&pool)
         .await
         .unwrap();
-        let items = [
-            item("t1", "c1", "cargo", "1", "2026-12-20"),
-            item("t2", "c1", "cargo", "1", "2026-12-25"),
-            item("t3", "c1", "cargo", "1", "2026-12-27"),
-        ];
-        post(&pool, &items).await.unwrap();
-        let expected = [
-            ("t1".into(), "aplicada".into(), Some(date("2026-12-26"))),
-            ("t2".into(), "aplicada".into(), Some(date("2026-12-26"))),
-            ("t3".into(), "aplicada".into(), Some(date("2026-12-27"))),
-        ];
-        assert_eq!(rows(&pool, "c1").await, expected);
-        let expected = [
-            (date("2026-12-24"), 100, 1, "enviada".into()),
-            (date("2026-12-25"), 100, 1, "enviada".into()),
-            (date("2026-12-26"), 200, 2, "proyectada".into()),
-            (date("2026-12-27"), 100, 1, "proyectada".into()),
-        ];
-        assert_eq!(dispersions(&pool, "c1").await, expected);
+        let items = [item("t1", "c1", "cargo", "1", "2026-12-20")];
+        assert!(matches!(post(&pool, &items).await, Err(Error::Internal(_))));
+        assert_eq!(count(&pool, "transactions").await, 0);
+        assert_eq!(count(&pool, "availability_totals").await, 0);
+        assert_eq!(saldo(&pool, "c1").await.0, 0);
+        assert_eq!(
+            dispersions(&pool, "c1").await,
+            [(date("2026-12-24"), 100, 1, "enviada".into())]
+        );
     }
 
     #[sqlx::test]
@@ -1000,7 +974,7 @@ mod tests {
     #[sqlx::test]
     #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
     async fn http_answers(pool: PgPool) {
-        let app = crate::api::router(pool);
+        let app = crate::api::router(pool.clone(), pool);
         let send = async |body: Value| {
             let request = Request::post("/transactions")
                 .header("content-type", "application/json")

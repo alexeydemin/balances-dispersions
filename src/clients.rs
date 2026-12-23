@@ -89,8 +89,8 @@ impl Http {
     pub fn new(base_url: &str, timeout: Duration) -> Result<Self, ApiError> {
         let base = reqwest::Url::parse(base_url)
             .map_err(|e| ApiError(format!("bad URL {base_url}: {e}")))?;
-        // ponytail: no TLS, the APIs are simulated here. For https enable the reqwest
-        // `rustls` feature and add CA certificates to the image.
+        // No TLS: the APIs are simulated here. For https, enable the reqwest `rustls` feature
+        // and add CA certificates to the image.
         if base.scheme() != "http" {
             return Err(ApiError(format!("only http:// URLs: {base_url}")));
         }

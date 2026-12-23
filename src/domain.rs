@@ -27,7 +27,7 @@ impl Tipo {
 
 /// Parses pesos with 0, 1 or 2 decimals into centavos: `"150"` -> `15000`, `"150.5"` -> `15050`,
 /// `"150.25"` -> `15025`. `None` for anything else: a sign, spaces, more decimals, a dot without digits on
-/// both sides, zero, or more than `i64` holds.
+/// both sides, zero, or more than `MAX_MONTO`.
 pub fn parse_monto(s: &str) -> Option<i64> {
     let (pesos, decimals) = s.split_once('.').unwrap_or((s, "00"));
     let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
@@ -41,8 +41,12 @@ pub fn parse_monto(s: &str) -> Option<i64> {
         .ok()?
         .checked_mul(100)?
         .checked_add(centavos)?;
-    (monto > 0).then_some(monto)
+    (1..=MAX_MONTO).contains(&monto).then_some(monto)
 }
+
+/// The largest `monto` of one transaction: 1,000,000,000.00 pesos. Far above any real payment, and small
+/// enough that a balance never comes near the `i64` limit.
+const MAX_MONTO: i64 = 100_000_000_000;
 
 /// Formats centavos as pesos with 2 decimals: `15025` -> `"150.25"`, `-5` -> `"-0.05"`.
 pub fn pesos(centavos: i64) -> String {
@@ -120,9 +124,8 @@ mod tests {
         assert_eq!(parse_monto("0.05"), Some(5));
         assert_eq!(parse_monto("0.5"), Some(50));
         assert_eq!(parse_monto("1"), Some(100));
-        assert_eq!(parse_monto("92233720368547758"), Some(i64::MAX - 7));
-        assert_eq!(parse_monto("92233720368547758.0"), Some(i64::MAX - 7));
-        assert_eq!(parse_monto("92233720368547758.07"), Some(i64::MAX));
+        assert_eq!(parse_monto("1000000000"), Some(100_000_000_000));
+        assert_eq!(parse_monto("1000000000.00"), Some(100_000_000_000));
     }
 
     #[test]
@@ -142,6 +145,8 @@ mod tests {
             "-0.01",
             " 5.00",
             "5.00 ",
+            "1000000000.01",
+            "92233720368547758.07",
             "1e3",
             "1,50",
             "1.2.3",
@@ -165,7 +170,7 @@ mod tests {
         assert_eq!(pesos(-5), "-0.05");
         assert_eq!(pesos(-15025), "-150.25");
         assert_eq!(pesos(i64::MIN), "-92233720368547758.08");
-        for centavos in [1, 99, 100, 15025, i64::MAX] {
+        for centavos in [1, 99, 100, 15025, MAX_MONTO] {
             assert_eq!(parse_monto(&pesos(centavos)), Some(centavos));
         }
     }
