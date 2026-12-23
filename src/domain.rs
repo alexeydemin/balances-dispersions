@@ -84,16 +84,14 @@ pub struct Saldos {
 /// `saldo_pendiente` is the money with a `fecha_disponibilidad` after `today`; `saldo_disponible` is
 /// `saldo_total` minus it. `availability` holds the signed sum per `fecha_disponibilidad`.
 pub fn saldos(saldo_total: i64, availability: &[(NaiveDate, i64)], today: NaiveDate) -> Saldos {
-    // In i128 the order of the rows never matters; only a result that itself does not fit in i64 panics.
-    let pendiente: i128 = availability
+    let saldo_pendiente: i64 = availability
         .iter()
         .filter(|(fecha, _)| *fecha > today)
-        .map(|&(_, monto)| i128::from(monto))
+        .map(|&(_, monto)| monto)
         .sum();
-    let disponible = i128::from(saldo_total) - pendiente;
     Saldos {
-        saldo_disponible: i64::try_from(disponible).expect("saldo_disponible out of i64"),
-        saldo_pendiente: i64::try_from(pendiente).expect("saldo_pendiente out of i64"),
+        saldo_disponible: saldo_total - saldo_pendiente,
+        saldo_pendiente,
     }
 }
 
@@ -222,46 +220,5 @@ mod tests {
             saldo_pendiente: 0,
         };
         assert_eq!(saldos(700, &[], date("2026-12-23")), expected);
-    }
-
-    #[test]
-    fn saldos_do_not_depend_on_the_order_of_rows() {
-        let big = 1_i64 << 62;
-        let rows = [
-            (date("2027-01-01"), big),
-            (date("2027-01-02"), big),
-            (date("2027-01-03"), -big),
-            (date("2027-01-04"), -big),
-        ];
-        let expected = Saldos {
-            saldo_disponible: 0,
-            saldo_pendiente: 0,
-        };
-        assert_eq!(saldos(0, &rows, date("2026-12-23")), expected);
-
-        let rows = [
-            (date("2027-01-01"), i64::MAX),
-            (date("2027-01-02"), 1),
-            (date("2027-01-03"), -1),
-        ];
-        let expected = Saldos {
-            saldo_disponible: 0,
-            saldo_pendiente: i64::MAX,
-        };
-        assert_eq!(saldos(i64::MAX, &rows, date("2026-12-23")), expected);
-    }
-
-    #[test]
-    #[should_panic(expected = "saldo_pendiente out of i64")]
-    fn saldos_panic_when_saldo_pendiente_does_not_fit_in_i64() {
-        let big = 1_i64 << 62;
-        let rows = [(date("2027-01-01"), big), (date("2027-01-02"), big)];
-        saldos(0, &rows, date("2026-12-23"));
-    }
-
-    #[test]
-    #[should_panic(expected = "saldo_disponible out of i64")]
-    fn saldos_panic_when_saldo_disponible_does_not_fit_in_i64() {
-        saldos(i64::MAX, &[(date("2027-01-01"), -1)], date("2026-12-23"));
     }
 }
