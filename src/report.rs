@@ -18,7 +18,7 @@ const HEADER: &str = "transaction_id,tipo,monto,fecha_creacion,fecha_disponibili
 
 type Row = (String, String, i64, DateTime<Utc>, NaiveDate);
 
-/// `GET /dispersions/{dispersion_id}/report.csv`: 200 with the rows, 404 for an unknown dispersion.
+/// `GET /dispersions/{dispersion_id}/report.csv`: 200 with the rows, 404 `dispersion_no_encontrada`.
 ///
 /// Headers, cursor and rows come from one REPEATABLE READ snapshot, so the sum of `monto` in the body equals
 /// the `x-dispersion-monto` header, also for a `proyectada` dispersion that changes during the download.
@@ -35,12 +35,17 @@ pub async fn report(State(pool): State<PgPool>, Path(dispersion_id): Path<String
             Body::from_stream(rows(tx)),
         )
             .into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, "dispersion_no_encontrada"),
         Err(e) => {
             eprintln!("report {dispersion_id}: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            error(StatusCode::INTERNAL_SERVER_ERROR, "error_interno")
         }
     }
+}
+
+/// `{"error": "<code>"}`, as the other endpoints.
+fn error(status: StatusCode, code: &str) -> Response {
+    (status, axum::Json(serde_json::json!({ "error": code }))).into_response()
 }
 
 /// Reads the dispersion and opens the cursor over its rows and the rows of the dispersions it absorbed.
@@ -286,6 +291,8 @@ mod tests {
     #[sqlx::test]
     #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
     async fn report_of_an_unknown_dispersion_is_404(pool: PgPool) {
-        assert_eq!(get(&pool, "dsp_x").await.status(), StatusCode::NOT_FOUND);
+        let res = get(&pool, "dsp_x").await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(text(res).await, r#"{"error":"dispersion_no_encontrada"}"#);
     }
 }

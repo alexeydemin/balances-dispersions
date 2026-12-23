@@ -82,16 +82,28 @@ impl From<sqlx::Error> for Error {
     }
 }
 
+/// `{"error": "<code>", "detalle": "<reason>"}`: 400 `solicitud_invalida`, 409 `transaction_id_en_conflicto`.
+/// 500: `{"error": "error_interno"}`.
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        match self {
-            Error::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
-            Error::Conflict(msg) => (StatusCode::CONFLICT, msg).into_response(),
+        let (status, body) = match self {
+            Error::BadRequest(msg) => (
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({"error": "solicitud_invalida", "detalle": msg}),
+            ),
+            Error::Conflict(msg) => (
+                StatusCode::CONFLICT,
+                serde_json::json!({"error": "transaction_id_en_conflicto", "detalle": msg}),
+            ),
             Error::Internal(msg) => {
                 eprintln!("POST /transactions: {msg}");
-                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({"error": "error_interno"}),
+                )
             }
-        }
+        };
+        (status, Json(body)).into_response()
     }
 }
 
@@ -1014,8 +1026,17 @@ mod tests {
         ]);
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
 
-        assert_eq!(send(json!([])).await.0, StatusCode::BAD_REQUEST);
+        let code = |body: &[u8]| serde_json::from_slice::<Value>(body).unwrap()["error"].clone();
+        let (status, body) = send(json!([])).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::BAD_REQUEST, json!("solicitud_invalida"))
+        );
         let other = json!([item("t1", "c1", "cargo", "2", "2026-12-20")]);
-        assert_eq!(send(other).await.0, StatusCode::CONFLICT);
+        let (status, body) = send(other).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, json!("transaction_id_en_conflicto"))
+        );
     }
 }
