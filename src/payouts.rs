@@ -371,7 +371,7 @@ mod tests {
     use crate::clients::PayoutAnswer;
     use crate::clients::fake::{FakeBankAccounts, FakePayments, OnPost};
     use chrono::TimeDelta;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::Notify;
 
     // Mexico City is UTC-6 all year.
@@ -385,11 +385,10 @@ mod tests {
         s.parse().unwrap()
     }
 
-    /// A clock that gives these times, one per call, and then the last one again.
-    fn clock(times: &[&str]) -> impl Fn() -> DateTime<Utc> + Sync {
-        let times: Vec<_> = times.iter().map(|t| utc(t)).collect();
-        let calls = AtomicUsize::new(0);
-        move || times[calls.fetch_add(1, Ordering::Relaxed).min(times.len() - 1)]
+    /// A clock that always gives this time.
+    fn fixed(t: &str) -> impl Fn() -> DateTime<Utc> + Sync {
+        let t = utc(t);
+        move || t
     }
 
     fn cuenta(clabe: &str) -> CuentaBancaria {
@@ -497,7 +496,7 @@ mod tests {
     #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
     async fn the_newest_due_dispersion_takes_the_older_ones(pool: PgPool) {
         seed(&pool).await;
-        let (bank, pay, at) = (bank(), FakePayments::default(), clock(&[NIGHT]));
+        let (bank, pay, at) = (bank(), FakePayments::default(), fixed(NIGHT));
         round(&pool, &bank, &pay, &at).await;
 
         assert_eq!(payouts(&pay), [("d23-1".into(), 1000)]);
@@ -524,7 +523,7 @@ mod tests {
     #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
     async fn a_stop_between_freeze_and_post_is_sent_once_by_check(pool: PgPool) {
         seed(&pool).await;
-        let (pay, at) = (FakePayments::default(), clock(&[NIGHT]));
+        let (pay, at) = (FakePayments::default(), fixed(NIGHT));
         // The process stops after the freeze, before the POST.
         let sent = freeze(&pool, &at, "cmp_1", &cuenta(CLABE)).await.unwrap();
         assert_eq!(sent.len(), 1);
@@ -542,7 +541,7 @@ mod tests {
     /// One POST that fails as `first`: the payout is still paid exactly once.
     async fn paid_once_after(pool: PgPool, first: OnPost) {
         seed(&pool).await;
-        let (bank, pay, at) = (bank(), FakePayments::default(), clock(&[NIGHT]));
+        let (bank, pay, at) = (bank(), FakePayments::default(), fixed(NIGHT));
         pay.on_next_posts([first]);
         round(&pool, &bank, &pay, &at).await;
         assert_eq!(payouts(&pay), [("d23-1".into(), 1000)]);
@@ -566,7 +565,7 @@ mod tests {
     #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
     async fn en_proceso_waits_for_the_next_pass(pool: PgPool) {
         seed(&pool).await;
-        let (bank, pay, at) = (bank(), FakePayments::default(), clock(&[NIGHT]));
+        let (bank, pay, at) = (bank(), FakePayments::default(), fixed(NIGHT));
         pay.on_next_posts([OnPost::LoseAnswer(PayoutEstado::EnProceso)]);
         round(&pool, &bank, &pay, &at).await;
         assert_eq!(row(&pool, "d23").await.0, "enviada");
@@ -583,7 +582,7 @@ mod tests {
     #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
     async fn post_error_then_get_fails_keeps_the_money_frozen(pool: PgPool) {
         seed(&pool).await;
-        let (bank, pay, at) = (bank(), FakePayments::default(), clock(&[NIGHT]));
+        let (bank, pay, at) = (bank(), FakePayments::default(), fixed(NIGHT));
         pay.on_next_posts([OnPost::Answer(PayoutEstado::Error)]);
         pay.fail_next_gets(1);
         round(&pool, &bank, &pay, &at).await;
@@ -613,7 +612,7 @@ mod tests {
     #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
     async fn a_late_answer_for_an_old_attempt_changes_nothing(pool: PgPool) {
         seed(&pool).await;
-        let at = clock(&[NIGHT]);
+        let at = fixed(NIGHT);
         let old = freeze(&pool, &at, "cmp_1", &cuenta(CLABE))
             .await
             .unwrap()
@@ -621,14 +620,20 @@ mod tests {
         finish(&pool, &at, &old, "fallida").await.unwrap();
         assert_eq!(saldo(&pool, "cmp_1").await, 1050);
 
-        let next = clock(&[NEXT_NIGHT]);
+        let next = fixed(NEXT_NIGHT);
         let new = freeze(&pool, &next, "cmp_1", &cuenta(CLABE)).await.unwrap();
         assert_eq!(new[0].key(), "d23-2");
         assert_eq!(saldo(&pool, "cmp_1").await, 50);
 
         finish(&pool, &next, &old, "pagada").await.unwrap();
         finish(&pool, &next, &old, "fallida").await.unwrap();
+        // The POST answer of attempt 1 (refused) arrives now.
+        let pay = FakePayments::default();
+        pay.on_next_posts([OnPost::Answer(PayoutEstado::Error)]);
+        post(&pool, &pay, &next, &old).await.unwrap();
         assert_eq!(row(&pool, "d23").await, st("enviada", 1000, 7, 2));
+        assert_eq!(text(&pool, "d23", "payout_id").await, None);
+        assert_eq!(text(&pool, "d23", "ultimo_error").await, None);
         assert_eq!(saldo(&pool, "cmp_1").await, 50);
     }
 
@@ -636,7 +641,7 @@ mod tests {
     #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
     async fn two_loops_at_the_same_time_pay_once(pool: PgPool) {
         seed(&pool).await;
-        let (bank, pay, at) = (bank(), FakePayments::default(), clock(&[NIGHT]));
+        let (bank, pay, at) = (bank(), FakePayments::default(), fixed(NIGHT));
         bank.set_delay(Duration::from_millis(20));
         pay.set_delay(Duration::from_millis(20));
         tokio::join!(
@@ -652,7 +657,7 @@ mod tests {
     #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
     async fn two_error_results_at_the_same_time_give_the_money_back_once(pool: PgPool) {
         seed(&pool).await;
-        let at = clock(&[NIGHT]);
+        let at = fixed(NIGHT);
         let d = freeze(&pool, &at, "cmp_1", &cuenta(CLABE))
             .await
             .unwrap()
@@ -678,13 +683,13 @@ mod tests {
         .await
         .unwrap();
         let (bank, pay) = (bank(), FakePayments::default());
-        round(&pool, &bank, &pay, &clock(&[NIGHT])).await;
+        round(&pool, &bank, &pay, &fixed(NIGHT)).await;
         assert!(payouts(&pay).is_empty());
         assert_eq!(row(&pool, "d22").await, st("proyectada", -500, 1, 0));
         assert_eq!(saldo(&pool, "cmp_1").await, 300);
 
         // The next day d24 is due too: it takes the debt of d22.
-        round(&pool, &bank, &pay, &clock(&[NEXT_NIGHT])).await;
+        round(&pool, &bank, &pay, &fixed(NEXT_NIGHT)).await;
         assert_eq!(payouts(&pay), [("d24-1".into(), 300)]);
         assert_eq!(row(&pool, "d22").await.0, "absorbida");
         assert_eq!(row(&pool, "d24").await, st("pagada", 300, 3, 1));
@@ -698,7 +703,7 @@ mod tests {
         let (bank, pay, at) = (
             FakeBankAccounts::default(),
             FakePayments::default(),
-            clock(&[NIGHT]),
+            fixed(NIGHT),
         );
         round(&pool, &bank, &pay, &at).await;
         assert!(payouts(&pay).is_empty());
@@ -737,13 +742,13 @@ mod tests {
         seed(&pool).await;
         let (bank, pay) = (bank(), FakePayments::default());
         pay.on_next_posts([OnPost::Answer(PayoutEstado::Error)]);
-        round(&pool, &bank, &pay, &clock(&[NIGHT])).await;
+        round(&pool, &bank, &pay, &fixed(NIGHT)).await;
         assert_eq!(row(&pool, "d23").await.0, "fallida");
         assert_eq!(saldo(&pool, "cmp_1").await, 1050);
 
         // Not again on the same payout day: at noon and at 00:59:59.
         for t in ["2026-12-23T18:00:00Z", "2026-12-24T06:59:59Z"] {
-            round(&pool, &bank, &pay, &clock(&[t])).await;
+            round(&pool, &bank, &pay, &fixed(t)).await;
             assert_eq!(payouts(&pay).len(), 1, "{t}");
         }
 
@@ -759,7 +764,7 @@ mod tests {
         bank.add("cmp_1", cuenta("002180000000000001"));
 
         // After 01:00: the fallida goes with a new key, the new money in its own payout.
-        round(&pool, &bank, &pay, &clock(&[NEXT_NIGHT])).await;
+        round(&pool, &bank, &pay, &fixed(NEXT_NIGHT)).await;
         assert_eq!(
             payouts(&pay),
             [
@@ -792,10 +797,27 @@ mod tests {
         .await
         .unwrap();
         let (bank, pay) = (bank(), FakePayments::default());
-        // The pass starts at 00:59:59; every freeze happens at 01:00:30.
-        send(&pool, &bank, &pay, &clock(&["2026-12-23T06:59:59Z", NIGHT]))
+        // The pass starts at 00:59:59. The freezes wait for the balance locks, held here until
+        // the clock is at 01:00:30.
+        let late = AtomicBool::new(false);
+        let clock = || {
+            utc(if late.load(Ordering::Relaxed) {
+                NIGHT
+            } else {
+                "2026-12-23T06:59:59Z"
+            })
+        };
+        let mut held = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM balances FOR UPDATE")
+            .execute(&mut *held)
             .await
             .unwrap();
+        let (sent, ()) = tokio::join!(send(&pool, &bank, &pay, &clock), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            late.store(true, Ordering::Relaxed);
+            held.commit().await.unwrap();
+        });
+        sent.unwrap();
 
         // cmp_1: at 01:00:30 its due total is 0, nothing is sent.
         assert_eq!(row(&pool, "a22").await.0, "proyectada");
@@ -813,7 +835,7 @@ mod tests {
     /// The attempt is paid or refused, but `check` resolves it before the POST answer arrives.
     async fn late_post_answer(pool: &PgPool, stored: PayoutEstado) -> FakePayments {
         seed(pool).await;
-        let (pay, at) = (FakePayments::default(), clock(&[NIGHT]));
+        let (pay, at) = (FakePayments::default(), fixed(NIGHT));
         let d = freeze(pool, &at, "cmp_1", &cuenta(CLABE))
             .await
             .unwrap()
