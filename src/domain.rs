@@ -44,8 +44,8 @@ pub fn parse_monto(s: &str) -> Option<i64> {
     (1..=MAX_MONTO).contains(&monto).then_some(monto)
 }
 
-/// The largest `monto` of one transaction: 1,000,000,000.00 pesos. Far above any real payment, and small
-/// enough that a balance never comes near the `i64` limit.
+/// The largest `monto` of one transaction: 1,000,000,000.00 pesos. Far above any real payment: a bigger
+/// one is an input error.
 const MAX_MONTO: i64 = 100_000_000_000;
 
 /// Formats centavos as pesos with 2 decimals: `15025` -> `"150.25"`, `-5` -> `"-0.05"`.

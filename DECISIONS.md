@@ -16,7 +16,7 @@ Decisions where the spec is not explicit, and why. The design itself (architectu
 
 **One bad item rejects the whole request.** `400` or `409`, and nothing is applied. With a partial apply, the producer would have to find out which items to send again.
 
-**`monto` in a request is a decimal string in pesos.** `"150"`, `"150.5"` or `"150.25"`: up to 2 decimals, above 0, no sign, at most 1,000,000,000.00, so a balance never comes near the `i64` limit. A JSON number may already be rounded as a float by the sender. Inside the system money is integer centavos (`i64`), never floating point.
+**`monto` in a request is a decimal string in pesos.** `"150"`, `"150.5"` or `"150.25"`: up to 2 decimals, above 0, no sign, at most 1,000,000,000.00 (a bigger one is an input error). A JSON number may already be rounded as a float by the sender. Inside the system money is integer centavos (`i64`), never floating point.
 
 **`ultima_transaccion_id` and `actualizado_al`** change with every new transaction of the company, `aplicada` or `rechazada`. A retry of a known transaction does not change them.
 
