@@ -94,8 +94,10 @@ impl Http {
         if base.scheme() != "http" {
             return Err(ApiError(format!("only http:// URLs: {base_url}")));
         }
+        // A redirect could answer with the estado of another payout: treat it as unknown.
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(net)?;
         Ok(Self { client, base })
@@ -384,7 +386,12 @@ pub mod fake {
 mod tests {
     use super::fake::*;
     use super::*;
-    use axum::{Router, extract::Path, routing::get};
+    use axum::{
+        Router,
+        extract::Path,
+        response::{IntoResponse, Redirect},
+        routing::get,
+    };
     use std::time::Instant;
 
     fn cuenta() -> CuentaBancaria {
@@ -433,10 +440,11 @@ mod tests {
                 "/payouts/{key}",
                 get(|Path(key): Path<String>| async move {
                     match key.as_str() {
-                        "k_proceso" => (StatusCode::OK, r#"{"estado":"en_proceso"}"#),
-                        "k_unknown" => (StatusCode::NOT_FOUND, ""),
-                        "k_weird" => (StatusCode::OK, r#"{"estado":"pendiente"}"#),
-                        _ => (StatusCode::SERVICE_UNAVAILABLE, ""),
+                        "k_proceso" => (StatusCode::OK, r#"{"estado":"en_proceso"}"#).into_response(),
+                        "k_unknown" => StatusCode::NOT_FOUND.into_response(),
+                        "k_weird" => (StatusCode::OK, r#"{"estado":"pendiente"}"#).into_response(),
+                        "k_moved" => Redirect::to("/payouts/k_proceso").into_response(),
+                        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                     }
                 }),
             );
@@ -492,6 +500,8 @@ mod tests {
         // An estado we do not know is not a result.
         assert!(api.get_payout("k_weird").await.is_err());
         assert!(api.get_payout("k_down").await.is_err());
+        // A redirect to another payout is not followed.
+        assert!(api.get_payout("k_moved").await.is_err());
     }
 
     #[test]
