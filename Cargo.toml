@@ -6,5 +6,10 @@ edition = "2024"
 [dependencies]
 axum = "0.8.9"
 chrono = "0.4.46"
+chrono-tz = "0.10.4"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "macros", "migrate"] }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net"] }
+
+[profile.release]
+# An i64 overflow of money panics (the DB transaction rolls back) instead of storing a wrong value.
+overflow-checks = true
