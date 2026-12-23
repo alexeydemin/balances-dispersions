@@ -134,7 +134,7 @@ fn txn(item: Item) -> Result<Txn, String> {
         company_id: id("company_id", item.company_id)?,
         tipo: tipo(&item.tipo).ok_or("tipo must be cargo, devolucion or contracargo")?,
         monto: domain::parse_monto(&item.monto).ok_or(
-            "monto must be a string of pesos above 0 with up to 2 decimals, like \"150.25\"",
+            "monto must be a string of pesos from 0.01 to 1000000000.00 with up to 2 decimals, like \"150.25\"",
         )?,
         fecha_creacion: fecha_creacion(&item.fecha_creacion)
             .ok_or("fecha_creacion must be RFC 3339 with an offset")?,
