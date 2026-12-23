@@ -175,9 +175,7 @@ struct PostBody<'a> {
 
 /// Centavos as a JSON number in pesos with 2 decimals: 800000 is `8000.00`. No floating point.
 fn pesos(centavos: i64) -> Box<RawValue> {
-    let sign = if centavos < 0 { "-" } else { "" };
-    let c = centavos.unsigned_abs();
-    RawValue::from_string(format!("{sign}{}.{:02}", c / 100, c % 100)).expect("a JSON number")
+    RawValue::from_string(crate::domain::pesos(centavos)).expect("a JSON number")
 }
 
 /// The body of a 2xx answer as `T`. Any other status is an error.
@@ -502,18 +500,6 @@ mod tests {
         assert!(api.get_payout("k_down").await.is_err());
         // A redirect to another payout is not followed.
         assert!(api.get_payout("k_moved").await.is_err());
-    }
-
-    #[test]
-    fn pesos_have_two_decimals() {
-        for (centavos, text) in [
-            (800_000, "8000.00"),
-            (5, "0.05"),
-            (12_345, "123.45"),
-            (-150, "-1.50"),
-        ] {
-            assert_eq!(pesos(centavos).get(), text);
-        }
     }
 
     #[tokio::test]
