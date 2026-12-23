@@ -7,6 +7,8 @@ services:
       POSTGRES_DB: balances
     ports:
       - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
     healthcheck:
       # -h localhost: during first init the server listens only on the unix socket
       test: ["CMD", "pg_isready", "-h", "localhost", "-U", "app", "-d", "balances"]
@@ -23,3 +25,6 @@ services:
     depends_on:
       db:
         condition: service_healthy
+
+volumes:
+  pgdata:
