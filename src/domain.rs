@@ -50,9 +50,8 @@ pub fn pesos(centavos: i64) -> String {
 
 /// Decides one transaction against the locked balance (DESIGN.md section 5.1).
 /// Returns the signed change of `saldo_total`, or `None` when a devolucion is rejected (saldo_insuficiente).
-/// Cargo and contracargo are always applied; a devolucion only if `saldo_total - monto >= 0`.
+/// Cargo and contracargo are always applied; a devolucion only if `saldo_total >= monto`.
 pub fn decide(tipo: Tipo, monto: i64, saldo_total: i64) -> Option<i64> {
-    // `saldo_total >= monto` is `saldo_total - monto >= 0` without a subtraction that can overflow.
     (tipo != Tipo::Devolucion || saldo_total >= monto).then(|| tipo.signed(monto))
 }
 
@@ -254,9 +253,15 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "saldo_pendiente out of i64")]
-    fn saldos_panic_when_a_result_does_not_fit_in_i64() {
+    fn saldos_panic_when_saldo_pendiente_does_not_fit_in_i64() {
         let big = 1_i64 << 62;
         let rows = [(date("2027-01-01"), big), (date("2027-01-02"), big)];
         saldos(0, &rows, date("2026-12-23"));
+    }
+
+    #[test]
+    #[should_panic(expected = "saldo_disponible out of i64")]
+    fn saldos_panic_when_saldo_disponible_does_not_fit_in_i64() {
+        saldos(i64::MAX, &[(date("2027-01-01"), -1)], date("2026-12-23"));
     }
 }
