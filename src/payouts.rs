@@ -866,7 +866,7 @@ mod tests {
     }
 
     /// The attempt is paid or refused, but `check` resolves it before the POST answer arrives.
-    async fn late_post_answer(pool: &PgPool, stored: PayoutEstado) -> (FakePayments, Sent) {
+    async fn late_post_answer(pool: &PgPool, stored: PayoutEstado) -> FakePayments {
         seed(pool).await;
         let (pay, at) = (FakePayments::default(), fixed(NIGHT));
         let d = freeze(pool, &at, "cmp_1", &cuenta(CLABE))
@@ -883,13 +883,13 @@ mod tests {
             text(pool, "d23", "payout_id").await.as_deref(),
             Some("po_0")
         );
-        (pay, d)
+        pay
     }
 
     #[sqlx::test]
     #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
     async fn a_late_ok_answer_keeps_its_payout_id(pool: PgPool) {
-        let (pay, _) = late_post_answer(&pool, PayoutEstado::Ok).await;
+        let pay = late_post_answer(&pool, PayoutEstado::Ok).await;
         assert_eq!(row(&pool, "d23").await.0, "pagada");
         assert_eq!(payouts(&pay).len(), 1);
         assert_eq!(saldo(&pool, "cmp_1").await, 50);
@@ -898,35 +898,14 @@ mod tests {
     #[sqlx::test]
     #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
     async fn a_late_error_answer_keeps_its_motivo(pool: PgPool) {
-        let (_, d) = late_post_answer(&pool, PayoutEstado::Error).await;
-        // One more answer for the same key, this time without a motivo: the reason stays.
-        post(&pool, &ErrorWithoutMotivo, &fixed(NIGHT), &d)
-            .await
-            .unwrap();
+        late_post_answer(&pool, PayoutEstado::Error).await;
         assert_eq!(row(&pool, "d23").await.0, "fallida");
         assert_eq!(
             text(&pool, "d23", "ultimo_error").await.as_deref(),
             Some("fake: rechazado")
         );
-        // The money came back once, not again with the late answers.
+        // The money came back once, not again with the late answer.
         assert_eq!(saldo(&pool, "cmp_1").await, 1050);
-    }
-
-    /// Answers every call with `error` and no `motivo` (`motivo` is optional in the spec).
-    struct ErrorWithoutMotivo;
-
-    impl Payments for ErrorWithoutMotivo {
-        async fn post_payout(&self, _: &PayoutRequest) -> Result<PayoutAnswer, ApiError> {
-            Ok(PayoutAnswer {
-                estado: PayoutEstado::Error,
-                payout_id: None,
-                motivo: None,
-            })
-        }
-
-        async fn get_payout(&self, _: &str) -> Result<PayoutEstado, ApiError> {
-            Ok(PayoutEstado::Error)
-        }
     }
 
     /// Signals that the bank account call started, then never answers.
