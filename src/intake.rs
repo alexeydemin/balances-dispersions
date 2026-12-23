@@ -419,7 +419,7 @@ mod tests {
     use super::*;
     use axum::{body::Body, http::Request};
     use serde_json::{Value, json};
-    use std::sync::{Arc, Mutex};
+    use std::cell::Cell;
     use std::time::Duration;
     use tower::ServiceExt;
 
@@ -466,6 +466,14 @@ mod tests {
         .fetch_one(pool)
         .await
         .unwrap()
+    }
+
+    async fn actualizado(pool: &PgPool, company: &str) -> DateTime<Utc> {
+        sqlx::query_scalar("SELECT actualizado_al FROM balances WHERE company_id = $1")
+            .bind(company)
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     /// (transaction_id, estado, fecha_dispersion) in seq order.
@@ -629,12 +637,7 @@ mod tests {
 
         assert_eq!(saldo(&pool, "c1").await, (6000, Some("t3".into())));
         assert_eq!(saldo(&pool, "c2").await, (5, Some("t4".into())));
-        let actualizado: DateTime<Utc> =
-            sqlx::query_scalar("SELECT actualizado_al FROM balances WHERE company_id = 'c1'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(actualizado, utc(NOON));
+        assert_eq!(actualizado(&pool, "c1").await, utc(NOON));
         let p = Some(date("2026-12-24"));
         let expected = [
             ("t1".into(), "aplicada".into(), p),
@@ -720,12 +723,16 @@ mod tests {
 
         // The same instant written with another offset is the same data.
         cargo["fecha_creacion"] = json!("2026-12-23T16:00:00.123456Z");
-        let items = [item("d1", "c1", "devolucion", "50", "2026-12-20"), cargo];
+        let items = txns(&[item("d1", "c1", "devolucion", "50", "2026-12-20"), cargo]);
         for _ in 0..2 {
-            // d1 is still rechazada, although the balance has the money now.
-            assert_eq!(post(&pool, &items).await.unwrap(), first);
+            // A day later d1 is still rechazada, although the balance has the money now.
+            let got = apply(&pool, &items, at("2026-12-24T18:00:00Z"))
+                .await
+                .unwrap();
+            assert_eq!(got, first);
         }
         assert_eq!(saldo(&pool, "c1").await, (10000, Some("t1".into())));
+        assert_eq!(actualizado(&pool, "c1").await, utc(NOON));
         assert_eq!(count(&pool, "transactions").await, 2);
         assert_eq!(
             dispersions(&pool, "c1").await,
@@ -887,15 +894,12 @@ mod tests {
             .unwrap();
 
         // The request starts at 00:59:59 and gets the lock at 01:00:00.
-        let clock = Arc::new(Mutex::new(utc("2026-12-23T06:59:59Z")));
+        let clock = Cell::new(utc("2026-12-23T06:59:59Z"));
         let t1 = txns(&[item("t1", "c1", "cargo", "1", "2026-12-22")]);
-        let request = apply(&pool, &t1, {
-            let clock = clock.clone();
-            move || *clock.lock().unwrap()
-        });
+        let request = apply(&pool, &t1, || clock.get());
         let release = async {
             wait_for_lock(&pool).await;
-            *clock.lock().unwrap() = utc("2026-12-23T07:00:00Z");
+            clock.set(utc("2026-12-23T07:00:00Z"));
             holder.commit().await.unwrap();
         };
         let (got, ()) = tokio::join!(request, release);
