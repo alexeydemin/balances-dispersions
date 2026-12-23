@@ -193,6 +193,18 @@ Only a dispersion that was never sent can be absorbed, and only by the dispersio
 - Answers: `200` with the CSV. `404`: unknown `dispersion_id`. `500`: database error before the first byte. A database error later closes the connection without the last chunk, so a cut file never looks complete.
 - A download holds one database connection until it ends.
 
+### 5.4 Reads
+
+`GET /companies/{company_id}/balance` and `GET /companies/{company_id}/dispersions?fecha=YYYY-MM-DD`, with the fields of the spec.
+
+- Amounts are JSON numbers in pesos with exactly 2 decimals (`8000.00`), written from centavos without floating point. Times are Mexico City time with milliseconds (`2026-12-01T14:32:10.123-06:00`).
+- The balance is one SQL statement (the balance row joined with its future availability totals), so both parts come from the same commit.
+- `dispersions` returns the dispersion whose payout day is `fecha`, in any `estado`. There is at most one, but the answer is a list, as in the spec. Extra field `absorbida_por`: for `estado = absorbida`, the dispersion that took its money.
+- Errors have the body `{"error": "<code>"}`:
+  - `404 company_no_encontrada`: no balance row, so the company never sent a transaction.
+  - `400 fecha_invalida`: `fecha` is missing or is not a `YYYY-MM-DD` date.
+  - `500 error_interno`: the database failed.
+
 ## 6. Producer contract (short version)
 
 - HTTP + JSON. `POST /transactions` takes a list of one or more transactions, in order.
