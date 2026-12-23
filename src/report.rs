@@ -12,7 +12,7 @@ use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use futures_util::{StreamExt, stream};
 use sqlx::{PgPool, Postgres, Transaction};
 
-use crate::domain::{TZ, Tipo, pesos};
+use crate::domain::{TZ, pesos};
 
 const HEADER: &str = "transaction_id,tipo,monto,fecha_creacion,fecha_disponibilidad\n";
 
@@ -23,7 +23,7 @@ type Row = (String, String, i64, DateTime<Utc>, NaiveDate);
 /// Headers, cursor and rows come from one REPEATABLE READ snapshot, so the sum of `monto` in the body equals
 /// the `x-dispersion-monto` header, also for a `proyectada` dispersion that changes during the download.
 /// A database error after the headers aborts the response without its last chunk: a cut file is never complete.
-// ponytail: one pool connection per download for its whole duration; a separate pool if downloads starve writes.
+/// A download holds one connection of the separate reports pool (`api::router`) until it ends.
 pub async fn report(State(pool): State<PgPool>, Path(dispersion_id): Path<String>) -> Response {
     match open(&pool, &dispersion_id).await {
         Ok(Some((monto, transacciones, tx))) => (
@@ -70,9 +70,12 @@ async fn open(
         return Ok(None);
     };
     // The days as an array, not a subquery: with `= ANY($2)` PostgreSQL reads the index in this order, no sort.
+    // `monto` with its sign: cargo adds, devolucion and contracargo take away.
     sqlx::query(
         "DECLARE report NO SCROLL CURSOR FOR
-         SELECT transaction_id, tipo, monto, fecha_creacion, fecha_disponibilidad FROM transactions
+         SELECT transaction_id, tipo, CASE WHEN tipo = 'cargo' THEN monto ELSE -monto END,
+                fecha_creacion, fecha_disponibilidad
+         FROM transactions
          WHERE company_id = $1 AND fecha_dispersion = ANY($2)
          ORDER BY fecha_dispersion, seq",
     )
@@ -99,13 +102,6 @@ fn rows(
             }
             let mut chunk = String::with_capacity(rows.len() * 96);
             for (transaction_id, tipo, monto, fecha_creacion, fecha_disponibilidad) in rows {
-                let monto = match tipo.as_str() {
-                    "cargo" => Tipo::Cargo,
-                    "devolucion" => Tipo::Devolucion,
-                    "contracargo" => Tipo::Contracargo,
-                    _ => return Err(sqlx::Error::Decode(format!("tipo {tipo}").into())),
-                }
-                .signed(monto);
                 push_field(&mut chunk, &transaction_id);
                 let fecha_creacion = fecha_creacion
                     .with_timezone(&TZ)
@@ -174,7 +170,10 @@ mod tests {
     async fn get(pool: &PgPool, dispersion_id: &str) -> Response {
         let uri = format!("/dispersions/{dispersion_id}/report.csv");
         let req = Request::get(uri).body(Body::empty()).unwrap();
-        crate::api::router(pool.clone()).oneshot(req).await.unwrap()
+        crate::api::router(pool.clone(), pool.clone())
+            .oneshot(req)
+            .await
+            .unwrap()
     }
 
     fn header(res: &Response, name: &str) -> String {

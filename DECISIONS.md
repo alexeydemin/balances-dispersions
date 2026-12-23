@@ -16,7 +16,7 @@ Decisions where the spec is not explicit, and why. The design itself (architectu
 
 **One bad item rejects the whole request.** `400` or `409`, and nothing is applied. With a partial apply, the producer would have to find out which items to send again.
 
-**`monto` in a request is a decimal string in pesos.** `"150"`, `"150.5"` or `"150.25"`: up to 2 decimals, above 0, no sign. A JSON number may already be rounded as a float by the sender. Inside the system money is integer centavos (`i64`), never floating point.
+**`monto` in a request is a decimal string in pesos.** `"150"`, `"150.5"` or `"150.25"`: up to 2 decimals, above 0, no sign, at most 1,000,000,000.00 (a bigger one is an input error). A JSON number may already be rounded as a float by the sender. Inside the system money is integer centavos (`i64`), never floating point.
 
 **`ultima_transaccion_id` and `actualizado_al`** change with every new transaction of the company, `aplicada` or `rechazada`. A retry of a known transaction does not change them.
 
@@ -38,11 +38,15 @@ Decisions where the spec is not explicit, and why. The design itself (architectu
 
 **A loop every minute, not a job at exactly 01:00.** After 01:00 the next pass sends what is due. A missed 01:00 (a restart, a deploy) or a crash needs nothing special: the next pass does the work. Several instances can run the loop at the same time: every change is a conditional update under the company lock, and the payment key prevents a second payment.
 
+**A panic in the payout loop stops the process.** Without that, the HTTP API and `/health` would keep answering while no payouts are made. The process exits with an error, Docker starts it again (`restart: unless-stopped`), and the next pass goes on safely, because the attempts and their keys are stored.
+
 **The payment key is `{dispersion_id}-{intentos}`.** Every attempt has its own key. A retry of the same attempt (after a timeout, or when `GET` answers `no_encontrado`) sends the same key and the same request, with the bank account stored at freeze, so it is never paid twice.
 
 **Money goes back only when `GET /payouts/{key}` answers `error`.** Only `ok` and `error` are final answers. A timeout, a 5xx or an unknown `estado` says nothing: the payout may still be paid, so the money stays out of the balance until a final answer. An `error` from `POST` is checked with `GET` first. We assume that the payments API stores a refused `POST`, so `GET` then answers `error` too.
 
 **A failed payout is sent again after the next 01:00.** Its money is back in the balance at once. After the next 01:00 it is sent again on its own (never absorbed), with a new key and the bank account of that moment, because the old account may be the reason of the failure. At most one new attempt per payout day. So a company can get two payouts on one day: the failed one and the new one.
+
+**A failed payout is sent again only if the balance still has its money.** After the failure the money is in the balance, so a `devolucion` may spend it. Without a check, the retry would pay the same money a second time and take the balance below 0. So the retry needs its `monto` in both `saldo_total` and `saldo_disponible`. Both are checked because a future `devolucion` makes `saldo_disponible` bigger. If the money is not there, the retry waits for new sales. It is never paid in parts, so its CSV always matches its `monto`.
 
 **No bank account means not sent.** If the bank accounts API answers `404`, or fails 3 times (5 s timeout each), the dispersion is not sent in this pass, the reason goes to `ultimo_error`, and no money is taken. The next pass tries again.
 
@@ -78,7 +82,6 @@ Decisions where the spec is not explicit, and why. The design itself (architectu
 
 ## Known limits
 
-- If the payout loop panics (for example an overflow of a sum), it stops, and the HTTP API keeps running. Payouts then wait for a restart of the service.
 - Two companies that send the same two new `transaction_id`s at the same moment, in opposite order, can deadlock. PostgreSQL stops one request with `500`, and its retry gets `409`.
-- Every CSV download holds one database connection until it ends. There is no limit on parallel downloads.
+- Every CSV download holds one connection of its own pool of 3 until it ends. A fourth parallel download waits up to 30 s for a free connection, then gets `500`.
 - Old data is never archived, and PostgreSQL is one server without a replica. Both are needed in production and are out of scope.

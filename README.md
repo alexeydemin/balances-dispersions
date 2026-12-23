@@ -140,7 +140,7 @@ curl -s localhost:8080/companies/cmp_error/balance
 
 Formats:
 
-- `monto` in a request: a decimal string in pesos with up to 2 decimals (`"150.25"`).
+- `monto` in a request: a decimal string in pesos with up to 2 decimals (`"150.25"`), at most `"1000000000.00"`.
 - Amounts in answers: JSON numbers in pesos with exactly 2 decimals (`8000.00`). In the CSV the same, with a sign: `devolucion` and `contracargo` are negative.
 - Times: Mexico City time with milliseconds (`2026-12-01T14:32:10.123-06:00`). `fecha_creacion` in the CSV keeps the microseconds it is stored with.
 

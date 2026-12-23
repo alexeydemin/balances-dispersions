@@ -24,6 +24,8 @@ services:
   app:
     build: .
     init: true
+    # The process exits if the payout loop stops (src/main.rs): start it again.
+    restart: unless-stopped
     environment:
       DATABASE_URL: postgres://app:app@db:5432/balances
       # The payout loop runs only when both are set. The default is the fake APIs.

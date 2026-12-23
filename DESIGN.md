@@ -126,7 +126,7 @@ dispersions (
 
 **Each transaction gets its dispersion when it is written:**
 
-`fecha_dispersion = max(fecha_disponibilidad, P)`, where P is the next payout day: today before 01:00 Mexico City time, else tomorrow. If the dispersion of that day is no longer `proyectada` (possible only if the clock went back), the next day is used.
+`fecha_dispersion = max(fecha_disponibilidad, P)`, where P is the next payout day: today before 01:00 Mexico City time, else tomorrow. If the dispersion of that day is no longer `proyectada` (possible only if a clock went back, or the clocks of two instances disagree around 01:00), the request fails with `500` and changes nothing. The producer retries it, and the retry applies once P has moved on.
 
 A dispersion is due when its `fecha < P`. So a transaction never goes into a dispersion that may already be sent.
 
@@ -169,7 +169,7 @@ Each round:
    1. Get the bank account (5 s timeout, 3 tries). If the answer is 404, or the API fails: not sent in this round, the reason goes to `ultimo_error`, no money is taken.
    2. Freeze, in one DB transaction under the company lock:
       - The newest due `proyectada` dispersion adds the `monto` of the older due ones. If the total is above 0: the older ones become `absorbida` (`absorbida_por` = this one), `saldo_total −= monto`, `estado = enviada`, `intentos += 1`, store the bank account, commit. If not: nothing changes, it waits for more money.
-      - A `fallida` dispersion is sent again the same way with its own transactions. It is never absorbed.
+      - A `fallida` dispersion is sent again the same way with its own transactions. It is never absorbed. Its money went back to the balance and may be spent since (for example by a `devolucion`), so it is sent only if, after the money above, both `saldo_total` and `saldo_disponible` still hold its `monto`. Else it waits for more money; it is never paid in parts.
    3. `POST /payouts` with the key `{dispersion_id}-{intentos}` and the stored request.
 2. **Check.** For each `enviada` dispersion, `GET /payouts/{key}`:
    - `ok`: `pagada`.
@@ -177,7 +177,7 @@ Each round:
    - `no_encontrado`: `POST` again with the same key and the stored request.
    - `en_proceso`, or anything else: ask again in the next round.
 
-The answer to a `POST` is used the same way, but an `error` from `POST` is checked with `GET` first. Money goes back only when `GET` answers `error`. Every result is applied in one DB transaction under the company lock, and only if the dispersion is still `enviada` with the same `intentos`. A late answer for an old attempt changes nothing.
+The answer to a `POST` is used the same way, but an `error` from `POST` is checked with `GET` first. Money goes back only when `GET` answers `error`. Money and `estado` change only in one DB transaction under the company lock, and only if the dispersion is still `enviada` with the same `intentos`. A late answer for an old attempt does not change them.
 
 Only a dispersion that was never sent can be absorbed, and only by the dispersion that is sent. This is one level only: a sent set of transactions never changes, and nothing is absorbed twice. The transaction rows do not change.
 
@@ -191,7 +191,7 @@ Only a dispersion that was never sent can be absorbed, and only by the dispersio
 - `monto` in the CSV has a sign: `cargo` is positive, `devolucion` and `contracargo` are negative.
 - After the freeze, the set never changes, so the sum of `monto` always equals the dispersion `monto`. The dispersion row and the transaction rows are read in one `REPEATABLE READ, READ ONLY` transaction. The answer has the `monto` and `transacciones` of that row in the headers `x-dispersion-monto` and `x-dispersion-transacciones`. So for a `proyectada` dispersion the report is a snapshot, and its sum equals the header even if new transactions come during the download.
 - Answers: `200` with the CSV. `404 {"error": "dispersion_no_encontrada"}`: unknown `dispersion_id`. `500 {"error": "error_interno"}`: database error before the first byte. A database error later closes the connection without the last chunk, so a cut file never looks complete.
-- A download holds one database connection until it ends.
+- A download holds one database connection until it ends. Downloads have their own pool of 3 connections, so slow downloads never take the connections of transactions, reads and payouts.
 
 ### 5.4 Reads
 
@@ -208,7 +208,7 @@ Only a dispersion that was never sent can be absorbed, and only by the dispersio
 ## 6. Producer contract (short version)
 
 - HTTP + JSON. `POST /transactions` takes a list of one or more transactions, in order.
-- Each item is an object: `transaction_id` and `company_id` (strings of 1 to 255 bytes, no NUL), `tipo` (`cargo`, `devolucion` or `contracargo`), `monto` (a decimal string in pesos with up to 2 decimals: `"150"`, `"150.5"` or `"150.25"`), `fecha_creacion` (RFC 3339 with an offset; stored with microseconds), `fecha_disponibilidad` (`YYYY-MM-DD`).
+- Each item is an object: `transaction_id` and `company_id` (strings of 1 to 255 bytes, no NUL), `tipo` (`cargo`, `devolucion` or `contracargo`), `monto` (a decimal string in pesos with up to 2 decimals, from `"0.01"` to `"1000000000.00"`: `"150"`, `"150.5"` or `"150.25"`), `fecha_creacion` (RFC 3339 with an offset; stored with microseconds), `fecha_disponibilidad` (`YYYY-MM-DD`).
 - Answers:
   - `200` with one result per item, in the same order: `{"transaction_id": …, "estado": "aplicada"}` or `{"transaction_id": …, "estado": "rechazada", "motivo": "saldo_insuficiente"}`. A rejection is a business result, not an error.
   - `400 {"error": "solicitud_invalida", "detalle": …}`: an item is invalid. `409 {"error": "transaction_id_en_conflicto", "detalle": …}`: an item has a known `transaction_id` with different data. In both cases nothing is applied. Do not retry the same request.
