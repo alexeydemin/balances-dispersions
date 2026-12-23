@@ -7,8 +7,14 @@ edition = "2024"
 axum = "0.8.9"
 chrono = "0.4.46"
 chrono-tz = "0.10.4"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "macros", "migrate"] }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net"] }
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["time"] }
+tower = { version = "0.5.3", features = ["util"] }
 
 [profile.release]
 # An i64 overflow of money panics (the DB transaction rolls back) instead of storing a wrong value.

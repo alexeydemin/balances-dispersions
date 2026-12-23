@@ -97,8 +97,11 @@ dependencies = [
  "axum",
  "chrono",
  "chrono-tz",
+ "serde",
+ "serde_json",
  "sqlx",
  "tokio",
+ "tower",
 ]
 
 [[package]]
