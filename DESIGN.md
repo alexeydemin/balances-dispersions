@@ -1,0 +1,222 @@
+# Design: balances and dispersions
+
+Status: **draft** (task 0). The capacity numbers are first estimates. Task 9 will check them with a load test.
+
+## 1. Requirements in short
+
+| What | Target |
+|---|---|
+| Transactions | 1,000/s average, 5,000/s peak, 1,000 companies; 5% of companies send 95% of the volume |
+| Balance visible after a transaction | p95 < 100 ms, p99 < 500 ms |
+| Projected dispersion updated | p99 < 1,000 ms |
+| Answer for a `devolucion` | synchronous, ≤ 1,000 ms |
+| Payouts | every day at 01:00 `America/Mexico_City` |
+| Money | never lost and never paid twice, also after crashes and retries |
+
+## 2. Architecture
+
+One stateless Rust service and one PostgreSQL database. No message broker and no cache. The service can run as one or more instances.
+
+```mermaid
+flowchart LR
+  P[Transaction producer] -- "POST /transactions (sync HTTP)" --> API
+  subgraph SVC [Rust service, one or more instances]
+    API[HTTP API - axum]
+    L[Payout loop, every minute]
+  end
+  API -- "one DB transaction per request" --> DB[(PostgreSQL)]
+  L -- "freeze, result, money back" --> DB
+  L --> BA[Bank accounts API]
+  L --> PA[Payments API]
+```
+
+**Main idea: every change of money is one PostgreSQL transaction that first locks the balance row of the company.**
+
+- The transaction starts with `SELECT … FROM balances WHERE company_id = ANY($1) ORDER BY company_id FOR UPDATE`. Missing rows are created first, in the same order (`INSERT … ON CONFLICT DO NOTHING`). The fixed order prevents deadlocks when a request has several companies.
+- Under the lock, the transactions of a company are decided one after another, in request order. A refund check reads the locked balance, so two refunds can never use the same money.
+- The payout loop takes the same lock to freeze a dispersion or to give money back. A payout and a transaction of the same company never run at the same time.
+- The API answers **only after the commit**. A `2xx` answer means the data is on disk.
+
+Why this is enough, also for a hot company:
+
+- The producer sends one request at a time per company (section 6), so the lock almost never waits.
+- A hot company sends many transactions in one request. 5,000 transactions per second become a few dozen DB transactions per second, not 5,000.
+- PostgreSQL already joins the commits of parallel transactions into one disk flush.
+- There is no state in memory. Any instance can serve any request, and a restart loses nothing that was confirmed.
+
+Reads (`balance`, `dispersions`, CSV report) go directly to PostgreSQL. They see a change as soon as it is committed.
+
+**Style:** synchronous HTTP for transactions, plus a periodic loop for payouts.
+
+Why no Kafka:
+
+- A `devolucion` needs a synchronous answer. With Kafka we would have to build an extra request and reply flow.
+- Kafka does not help with a hot company: order per company means one partition and one consumer.
+- It is one more system to run and one more point of failure. The task asks for the simplest solution that meets the requirements.
+
+Kafka makes sense later, if other systems want to read the stream of transactions.
+
+## 3. Technology
+
+| Part | Choice | Why |
+|---|---|---|
+| Runtime | Rust, tokio | Required. Async I/O for many HTTP calls at the same time |
+| HTTP | axum | Standard tokio stack. Supports streaming responses for the CSV report |
+| Database | PostgreSQL | ACID: one commit stores transactions, balance and dispersion together. Row locks give order per company. Unique keys give idempotency. Streams large results with a cursor |
+| DB access | sqlx | Async, plain SQL |
+| Time | chrono, chrono-tz | `America/Mexico_City` for 01:00 and for "today" |
+| External APIs | Rust traits, HTTP clients, fakes for tests | The APIs are out of scope |
+
+Money is always integer centavos (`i64`) inside the system. Never floating point.
+
+## 4. Data model
+
+```sql
+transactions (
+  transaction_id        text PRIMARY KEY,
+  company_id            text        NOT NULL,
+  seq                   bigint GENERATED ALWAYS AS IDENTITY, -- order inside a company (rows are inserted under its lock)
+  tipo                  text        NOT NULL, -- cargo | devolucion | contracargo
+  monto                 bigint      NOT NULL, -- centavos, always > 0
+  estado                text        NOT NULL, -- aplicada | rechazada
+  fecha_creacion        timestamptz NOT NULL,
+  fecha_disponibilidad  date        NOT NULL,
+  fecha_dispersion      date                  -- payout day of this row; NULL if rechazada
+);
+-- index (company_id, fecha_dispersion, seq): CSV report
+
+balances (
+  company_id            text PRIMARY KEY,
+  saldo_total           bigint NOT NULL,      -- applied transactions minus sent or paid dispersions
+  ultima_transaccion_id text,
+  actualizado_al        timestamptz
+);
+
+availability_totals (                         -- for saldo_pendiente
+  company_id            text,
+  fecha_disponibilidad  date,
+  monto                 bigint NOT NULL,      -- signed sum, centavos
+  PRIMARY KEY (company_id, fecha_disponibilidad)
+);
+
+dispersions (
+  dispersion_id   text PRIMARY KEY,
+  company_id      text   NOT NULL,
+  fecha           date   NOT NULL,            -- payout day
+  monto           bigint NOT NULL,            -- signed sum, centavos
+  transacciones   bigint NOT NULL,
+  estado          text   NOT NULL,            -- proyectada | enviada | pagada | fallida | absorbida
+  absorbida_por   text,                       -- the sent dispersion that took this never-sent one
+  intentos        int    NOT NULL DEFAULT 0,  -- attempt number; payment key = {dispersion_id}-{intentos}
+  cuenta_bancaria jsonb,                      -- bank account stored at freeze, used by every retry
+  payout_id       text,
+  ultimo_error    text,
+  creada_en timestamptz, enviada_en timestamptz, resuelta_en timestamptz,
+  UNIQUE (company_id, fecha)
+);
+```
+
+**Balance fields:**
+
+- `saldo_total` is stored.
+- `saldo_pendiente` = sum of `availability_totals` where `fecha_disponibilidad > today`. Future money is never in a sent dispersion, so there is nothing to subtract.
+- `saldo_disponible` = `saldo_total − saldo_pendiente`.
+
+"Today" is computed at read time. Money moves from pending to available at midnight without any job.
+
+**Each transaction gets its dispersion when it is written:**
+
+`fecha_dispersion = max(fecha_disponibilidad, P)`, where P is the next payout day: today before 01:00 Mexico City time, else tomorrow. If the dispersion of that day is no longer `proyectada` (possible only if the clock went back), the next day is used.
+
+A dispersion is due when its `fecha < P`. So a transaction never goes into a dispersion that may already be sent.
+
+Money that is already available goes to the next payout that is not sent yet. A transaction that comes late goes to the next payout without any extra logic. In the same commit, the amount is added to that dispersion row (`estado = proyectada`). This row is the projected dispersion, so it has the same delay as the balance.
+
+We set `fecha_dispersion` on insert, so payouts never need a mass `UPDATE` of millions of rows at night.
+
+## 5. Flows
+
+### 5.1 Transaction
+
+1. The producer sends `POST /transactions` with a list of one or more transactions.
+2. The API checks the format of the whole list. If one item is invalid: `400` for the whole request, nothing is applied.
+3. In one DB transaction: create and lock the balance rows of the companies in the list, and read the `transaction_id`s that already exist (one query). A known id with the same data gets its first answer again. A known id with different data, also inside the same list: `409` for the whole request, nothing is applied.
+4. New transactions are decided in list order:
+   - `cargo`: `saldo_total += monto`
+   - `contracargo`: `saldo_total −= monto`, always
+   - `devolucion`: `saldo_total −= monto` only if `saldo_total − monto ≥ 0`, else `rechazada`
+5. Insert the rows, update the balance, dispersion totals and availability totals, commit, then answer one result per item.
+
+### 5.2 Payouts
+
+One loop runs every minute. Several instances may run it at the same time: every change is a conditional update under the company lock, and the payment key prevents a second payment. A missed 01:00 or a crash needs no special case: the next round does the work.
+
+```mermaid
+stateDiagram-v2
+  [*] --> proyectada
+  proyectada --> proyectada: not sent in this round, reason in ultimo_error
+  proyectada --> absorbida: taken by a newer due dispersion that is sent
+  proyectada --> enviada: freeze, money taken from balance
+  enviada --> enviada: no final answer yet, ask again next round
+  enviada --> pagada: estado ok
+  enviada --> fallida: GET says error, money back to balance
+  fallida --> enviada: after the next 1 AM, new attempt with a new key
+```
+
+Each round:
+
+1. **Send.** For each company whose due `proyectada` dispersions add up to more than 0, or that has a `fallida` one whose last attempt (`enviada_en`) was before the last 01:00:
+   1. Get the bank account (timeout, a few retries). If the answer is 404, or the API fails: not sent in this round, the reason goes to `ultimo_error`, no money is taken.
+   2. Freeze, in one DB transaction under the company lock:
+      - The newest due `proyectada` dispersion adds the `monto` of the older due ones. If the total is above 0: the older ones become `absorbida` (`absorbida_por` = this one), `saldo_total −= monto`, `estado = enviada`, `intentos += 1`, store the bank account, commit. If not: nothing changes, it waits for more money.
+      - A `fallida` dispersion is sent again the same way with its own transactions. It is never absorbed.
+   3. `POST /payouts` with the key `{dispersion_id}-{intentos}` and the stored request.
+2. **Check.** For each `enviada` dispersion, `GET /payouts/{key}`:
+   - `ok`: `pagada`.
+   - `error`: `fallida`, the money goes back to `saldo_total`.
+   - `no_encontrado`: `POST` again with the same key and the stored request.
+   - `en_proceso`, or anything else: ask again in the next round.
+
+The answer to a `POST` is used the same way, but an `error` from `POST` is checked with `GET` first. Money goes back only when `GET` answers `error`. Every result is applied in one DB transaction under the company lock, and only if the dispersion is still `enviada` with the same `intentos`. A late answer for an old attempt changes nothing.
+
+Only a dispersion that was never sent can be absorbed, and only by the dispersion that is sent. This is one level only: a sent set of transactions never changes, and nothing is absorbed twice. The transaction rows do not change.
+
+### 5.3 CSV report
+
+`GET /dispersions/{dispersion_id}/report.csv`
+
+- It streams rows from a database cursor (chunked HTTP). Nothing is loaded fully in memory.
+- Rows: transactions with `fecha_dispersion` equal to the day of this dispersion, or to the day of a dispersion with `absorbida_por` = this one. Ordered by `(fecha_dispersion, seq)`, which follows the index.
+- `monto` in the CSV has a sign: `cargo` is positive, `devolucion` and `contracargo` are negative.
+- After the freeze, the set never changes, so the sum of `monto` always equals the dispersion `monto`. For a `proyectada` dispersion the report is a snapshot: the dispersion row and the transaction rows are read in one `REPEATABLE READ` transaction.
+
+## 6. Producer contract (short version)
+
+- HTTP + JSON. `POST /transactions` takes a list of one or more transactions, in order.
+- Answers:
+  - `200` with one result per item, in the same order: `{"transaction_id": …, "estado": "aplicada"}` or `{"transaction_id": …, "estado": "rechazada", "motivo": "saldo_insuficiente"}`. A rejection is a business result, not an error.
+  - `400`: an item is invalid. `409`: an item has a known `transaction_id` with different data. In both cases nothing is applied. Do not retry the same request.
+  - `503`: overload, retry.
+- A `200` answer means all items are stored and will not be lost.
+- Retries: after a timeout, a connection error or a 5xx, send the same request again, with the same `transaction_id`s and a growing wait. We return the first answers again. Never make a new id for the same transaction.
+- Order: we process the transactions of a company in the order they arrive. Do not send a new request for a company before you get the answer to the previous one. When a company sends a lot, put many transactions in one request.
+- Why lists: one by one, with about 10 ms per answer, a company can send only about 100 transactions per second. The peak needs up to 5,000.
+
+## 7. Capacity (first estimate)
+
+- Peak: 5,000 transactions/s. 95% come from about 50 companies that send lists (for example 100–500 per request): about 10–50 DB transactions/s. The other 5% (about 250/s) come from 950 companies, often one per request: about 250 DB transactions/s.
+- One DB transaction (lock, one select, one multi-row insert, a few upserts) takes about 2–5 ms on SSD. About 300 DB transactions/s with a pool of 20–50 connections is far from the limit of one PostgreSQL.
+- Balance delay = request time, about 5–10 ms in the normal case. p99 depends mostly on PostgreSQL disk pauses. The budget is 500 ms. The projected dispersion changes in the same commit, so it has the same delay.
+- One company with the whole peak: 5,000/s with one request at a time needs about 50 transactions per request at 10 ms. Lists of 100–500 leave a big margin.
+- Storage: about 86 M rows per day, about 15–25 GB per day with indexes. Archiving old data is needed in production and is out of scope here.
+- 10× load (50,000/s): more service instances cost nothing (no state). The limit is the PostgreSQL write speed: about 50,000 rows/s in multi-row inserts, close to what one server can do. A hot company with the whole load needs lists of about 500 per request. For more companies, the next step is to split companies by `hash(company_id)` across databases. This does not help one very hot company: for it, the limit is one database with bigger lists (or `COPY`).
+- High availability: two or more instances behind a load balancer. There is no leader, because all coordination is in PostgreSQL. PostgreSQL is one server here; a replica is out of scope.
+
+## 8. Open points (to move to DECISIONS.md)
+
+- A payout pays all available money that is not paid yet, not only the transactions of one day. Older not-sent dispersions are added to the newest one. A failed one is sent again on its own after the next 01:00, so a company can get two payouts on the same day.
+- A chargeback can make the balance negative. A refund with a future `fecha_disponibilidad` can too, after earlier money is paid. We still pay by date. The debt is taken from later dispersions.
+- The `fecha` of a dispersion is the payout day, not the `fecha_disponibilidad` of each transaction.
+- Payments API: only `estado: ok` or `estado: error` is a final answer; anything else means "unknown". Money goes back only when `GET /payouts/{key}` answers `error`. We assume that a `POST` answered with `error` is stored by the API, so `GET` then answers `error` too.
+- Order means arrival order inside one company.
+- Amounts in JSON: pesos with 2 decimals, as in the examples. The producer sends `monto` as a decimal string, for example `"150.25"`, so no floating point is used.
