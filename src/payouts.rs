@@ -801,10 +801,13 @@ mod tests {
         assert_eq!(saldo(&pool, "cmp_1").await, 1050);
         let more = async |sql: &'static str| sqlx::raw_sql(sql).execute(&pool).await.unwrap();
 
-        // A devolucion of 1000 spends the money that came back: the fallida waits.
+        // A devolucion of 1000, available on Dec 30, spends the money that came back. saldo_total is 50;
+        // saldo_disponible is 1050, because a future devolucion makes it bigger. The fallida waits.
         more(
-            "INSERT INTO dispersions (dispersion_id, company_id, fecha, monto, transacciones)
-                VALUES ('d24', 'cmp_1', '2026-12-24', -1000, 1);
+            "UPDATE dispersions SET monto = monto - 1000, transacciones = transacciones + 1
+                WHERE dispersion_id = 'd30';
+              INSERT INTO availability_totals (company_id, fecha_disponibilidad, monto)
+                VALUES ('cmp_1', '2026-12-30', -1000);
               UPDATE balances SET saldo_total = saldo_total - 1000 WHERE company_id = 'cmp_1';",
         )
         .await;
@@ -813,17 +816,20 @@ mod tests {
         assert_eq!(row(&pool, "d23").await, st("fallida", 1000, 7, 1));
         assert_eq!(saldo(&pool, "cmp_1").await, 50);
 
-        // 1000 available only on Dec 30 is in saldo_total, not in saldo_disponible: it still waits.
+        // 2000 available on Dec 31, and a devolucion of 1000 available now. saldo_total is 1050;
+        // saldo_disponible is 50. The fallida still waits.
         more(
-            "UPDATE dispersions SET monto = monto + 1000, transacciones = transacciones + 1
-                WHERE dispersion_id = 'd30';
+            "INSERT INTO dispersions (dispersion_id, company_id, fecha, monto, transacciones) VALUES
+                ('d31', 'cmp_1', '2026-12-31', 2000, 1),
+                ('d24', 'cmp_1', '2026-12-24', -1000, 1);
               INSERT INTO availability_totals (company_id, fecha_disponibilidad, monto)
-                VALUES ('cmp_1', '2026-12-30', 1000);
+                VALUES ('cmp_1', '2026-12-31', 2000);
               UPDATE balances SET saldo_total = saldo_total + 1000 WHERE company_id = 'cmp_1';",
         )
         .await;
         round(&pool, &bank, &pay, &fixed(NEXT_NIGHT)).await;
         assert_eq!(payouts(&pay).len(), 1);
+        assert_eq!(saldo(&pool, "cmp_1").await, 1050);
 
         // 1000 available now: the fallida is sent again, in full.
         more(
