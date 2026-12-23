@@ -38,6 +38,8 @@ Decisions where the spec is not explicit, and why. The design itself (architectu
 
 **A loop every minute, not a job at exactly 01:00.** After 01:00 the next pass sends what is due. A missed 01:00 (a restart, a deploy) or a crash needs nothing special: the next pass does the work. Several instances can run the loop at the same time: every change is a conditional update under the company lock, and the payment key prevents a second payment.
 
+**A panic in the payout loop stops the process.** Without that, the HTTP API and `/health` would keep answering while no payouts are made. The process exits with an error, Docker starts it again (`restart: unless-stopped`), and the next pass goes on safely, because the attempts and their keys are stored.
+
 **The payment key is `{dispersion_id}-{intentos}`.** Every attempt has its own key. A retry of the same attempt (after a timeout, or when `GET` answers `no_encontrado`) sends the same key and the same request, with the bank account stored at freeze, so it is never paid twice.
 
 **Money goes back only when `GET /payouts/{key}` answers `error`.** Only `ok` and `error` are final answers. A timeout, a 5xx or an unknown `estado` says nothing: the payout may still be paid, so the money stays out of the balance until a final answer. An `error` from `POST` is checked with `GET` first. We assume that the payments API stores a refused `POST`, so `GET` then answers `error` too.
@@ -80,7 +82,6 @@ Decisions where the spec is not explicit, and why. The design itself (architectu
 
 ## Known limits
 
-- If the payout loop panics (for example an overflow of a sum), it stops, and the HTTP API keeps running. Payouts then wait for a restart of the service.
 - Two companies that send the same two new `transaction_id`s at the same moment, in opposite order, can deadlock. PostgreSQL stops one request with `500`, and its retry gets `409`.
 - Every CSV download holds one connection of its own pool of 3 until it ends. A fourth parallel download waits up to 30 s for a free connection, then gets `500`.
 - Old data is never archived, and PostgreSQL is one server without a replica. Both are needed in production and are out of scope.
