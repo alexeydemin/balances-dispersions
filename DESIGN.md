@@ -1,6 +1,6 @@
 # Design: balances and dispersions
 
-Status: **draft** (task 0). The capacity numbers are first estimates. Task 9 will check them with a load test.
+Status: **final**. The decisions where the spec is not explicit, and why: [DECISIONS.md](DECISIONS.md). How to run it, the demo and all error codes: [README.md](README.md).
 
 ## 1. Requirements in short
 
@@ -52,7 +52,7 @@ Why no Kafka:
 
 - A `devolucion` needs a synchronous answer. With Kafka we would have to build an extra request and reply flow.
 - Kafka does not help with a hot company: order per company means one partition and one consumer.
-- It is one more system to run and one more point of failure. The task asks for the simplest solution that meets the requirements.
+- It is one more system to run and one more point of failure. The spec asks for the simplest solution that meets the requirements.
 
 Kafka makes sense later, if other systems want to read the stream of transactions.
 
@@ -65,7 +65,7 @@ Kafka makes sense later, if other systems want to read the stream of transaction
 | Database | PostgreSQL | ACID: one commit stores transactions, balance and dispersion together. Row locks give order per company. Unique keys give idempotency. Streams large results with a cursor |
 | DB access | sqlx | Async, plain SQL |
 | Time | chrono, chrono-tz | `America/Mexico_City` for 01:00 and for "today" |
-| External APIs | Rust traits, HTTP clients, fakes for tests | The APIs are out of scope |
+| External APIs | Rust traits, HTTP clients, fakes for tests, a fake HTTP server for the demo | The APIs are out of scope |
 
 Money is always integer centavos (`i64`) inside the system. Never floating point.
 
@@ -190,7 +190,7 @@ Only a dispersion that was never sent can be absorbed, and only by the dispersio
 - Rows: transactions with `fecha_dispersion` equal to the day of this dispersion, or to the day of a dispersion with `absorbida_por` = this one. Ordered by `(fecha_dispersion, seq)`. The days are passed as a list (`fecha_dispersion = ANY($2)`), so PostgreSQL reads the index in this order and does not sort. With a subquery instead of the list, it sorts all rows first.
 - `monto` in the CSV has a sign: `cargo` is positive, `devolucion` and `contracargo` are negative.
 - After the freeze, the set never changes, so the sum of `monto` always equals the dispersion `monto`. The dispersion row and the transaction rows are read in one `REPEATABLE READ, READ ONLY` transaction. The answer has the `monto` and `transacciones` of that row in the headers `x-dispersion-monto` and `x-dispersion-transacciones`. So for a `proyectada` dispersion the report is a snapshot, and its sum equals the header even if new transactions come during the download.
-- Answers: `200` with the CSV. `404`: unknown `dispersion_id`. `500`: database error before the first byte. A database error later closes the connection without the last chunk, so a cut file never looks complete.
+- Answers: `200` with the CSV. `404 {"error": "dispersion_no_encontrada"}`: unknown `dispersion_id`. `500 {"error": "error_interno"}`: database error before the first byte. A database error later closes the connection without the last chunk, so a cut file never looks complete.
 - A download holds one database connection until it ends.
 
 ### 5.4 Reads
@@ -208,11 +208,11 @@ Only a dispersion that was never sent can be absorbed, and only by the dispersio
 ## 6. Producer contract (short version)
 
 - HTTP + JSON. `POST /transactions` takes a list of one or more transactions, in order.
-- Each item is an object: `transaction_id` and `company_id` (strings of 1 to 255 bytes, no NUL), `tipo` (`cargo`, `devolucion` or `contracargo`), `monto` (a string, section 8), `fecha_creacion` (RFC 3339 with an offset; stored with microseconds), `fecha_disponibilidad` (`YYYY-MM-DD`).
+- Each item is an object: `transaction_id` and `company_id` (strings of 1 to 255 bytes, no NUL), `tipo` (`cargo`, `devolucion` or `contracargo`), `monto` (a decimal string in pesos with up to 2 decimals: `"150"`, `"150.5"` or `"150.25"`), `fecha_creacion` (RFC 3339 with an offset; stored with microseconds), `fecha_disponibilidad` (`YYYY-MM-DD`).
 - Answers:
   - `200` with one result per item, in the same order: `{"transaction_id": …, "estado": "aplicada"}` or `{"transaction_id": …, "estado": "rechazada", "motivo": "saldo_insuficiente"}`. A rejection is a business result, not an error.
-  - `400`: an item is invalid. `409`: an item has a known `transaction_id` with different data. In both cases nothing is applied. Do not retry the same request.
-  - `503`: overload, retry.
+  - `400 {"error": "solicitud_invalida", "detalle": …}`: an item is invalid. `409 {"error": "transaction_id_en_conflicto", "detalle": …}`: an item has a known `transaction_id` with different data. In both cases nothing is applied. Do not retry the same request.
+  - `500 {"error": "error_interno"}`: the DB transaction failed and nothing is applied. Retry.
 - A `200` answer means all items are stored and will not be lost.
 - Retries: after a timeout, a connection error or a 5xx, send the same request again, with the same `transaction_id`s and a growing wait. We return the first answers again. Never make a new id for the same transaction.
 - Order: we process the transactions of a company in the order they arrive. Do not send a new request for a company before you get the answer to the previous one. When a company sends a lot, put many transactions in one request.
@@ -228,11 +228,6 @@ Only a dispersion that was never sent can be absorbed, and only by the dispersio
 - 10× load (50,000/s): more service instances cost nothing (no state). The limit is the PostgreSQL write speed: about 50,000 rows/s in multi-row inserts, close to what one server can do. A hot company with the whole load needs lists of about 500 per request. For more companies, the next step is to split companies by `hash(company_id)` across databases. This does not help one very hot company: for it, the limit is one database with bigger lists (or `COPY`).
 - High availability: two or more instances behind a load balancer. There is no leader, because all coordination is in PostgreSQL. PostgreSQL is one server here; a replica is out of scope.
 
-## 8. Open points (to move to DECISIONS.md)
+## 8. Decisions
 
-- A payout pays all available money that is not paid yet, not only the transactions of one day. Older not-sent dispersions are added to the newest one. A failed one is sent again on its own after the next 01:00, so a company can get two payouts on the same day.
-- A chargeback can make the balance negative. A refund with a future `fecha_disponibilidad` can too, after earlier money is paid. We still pay by date. The debt is taken from later dispersions.
-- The `fecha` of a dispersion is the payout day, not the `fecha_disponibilidad` of each transaction.
-- Payments API: only `estado: ok` or `estado: error` is a final answer; anything else means "unknown". Money goes back only when `GET /payouts/{key}` answers `error`. We assume that a `POST` answered with `error` is stored by the API, so `GET` then answers `error` too.
-- Order means arrival order inside one company.
-- Amounts in JSON: pesos. The producer sends `monto` as a decimal string with 0, 1 or 2 decimals, for example `"150"`, `"150.5"` or `"150.25"`, so no floating point is used.
+The decisions where the spec is not explicit, and why, are in [DECISIONS.md](DECISIONS.md).
