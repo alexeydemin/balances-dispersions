@@ -13,6 +13,7 @@
 //!     cargo run --release --example load
 //! Settings (env): URL=http://localhost:8080 RATE=5000 SECS=60 HOT=50 TICK_MS=100
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::{Days, NaiveDate, Utc};
@@ -21,13 +22,15 @@ use tokio::time::{Instant, sleep, sleep_until};
 
 const COMPANIES: usize = 1000;
 const MAX_LIST: u64 = 1000;
+/// The delays are also shown per window of this many seconds, to see a pause of the database.
+const WINDOW_SECS: u64 = 10;
 
 #[derive(Default)]
 struct Stats {
     /// Request sent -> 200 (the commit is done). One value per transaction.
     post: Vec<Duration>,
-    /// Request sent -> a balance read shows the transaction. One value per transaction.
-    visible: Vec<Duration>,
+    /// Request sent -> a balance read shows the transaction. One value per transaction, by window.
+    visible: BTreeMap<u64, Vec<Duration>>,
     requests: u64,
     retries: u64,
     /// Balance reads. Equal to the requests if the first read after each 200 shows the transaction.
@@ -98,7 +101,9 @@ async fn main() {
     for task in tasks {
         let s = task.await.unwrap();
         all.post.extend(s.post);
-        all.visible.extend(s.visible);
+        for (window, v) in s.visible {
+            all.visible.entry(window).or_default().extend(v);
+        }
         all.requests += s.requests;
         all.retries += s.retries;
         all.reads += s.reads;
@@ -123,10 +128,20 @@ async fn main() {
         "POST answer (commit):          {}",
         percentiles(&mut all.post)
     );
+    let mut visible: Vec<Duration> = all.visible.values().flatten().copied().collect();
     println!(
         "balance shows the transaction: {}",
-        percentiles(&mut all.visible)
+        percentiles(&mut visible)
     );
+    for (window, v) in &mut all.visible {
+        let from = window * WINDOW_SECS;
+        println!(
+            "  {from:>3}-{:<3} s: {:>6} transactions, {}",
+            from + WINDOW_SECS,
+            v.len(),
+            percentiles(v)
+        );
+    }
 }
 
 /// The producer of one company.
@@ -175,7 +190,11 @@ async fn send(
             s.wrong_saldo += 1;
         }
         s.post.extend(std::iter::repeat_n(post_time, list.len()));
-        s.visible.extend(std::iter::repeat_n(visible, list.len()));
+        let window = (sent_at - start).as_secs() / WINDOW_SECS;
+        s.visible
+            .entry(window)
+            .or_default()
+            .extend(std::iter::repeat_n(visible, list.len()));
     }
 }
 
