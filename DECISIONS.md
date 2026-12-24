@@ -34,6 +34,12 @@ Decisions where the spec is not explicit, and why. The design itself (architectu
 
 **A total of 0 or less is not sent.** A due dispersion whose total, with the older due ones, is not above 0 waits. A later dispersion with more money takes it, so a debt is paid back from later money.
 
+**Trade-off: one table for the day and its payment, not two.** The other option was a separate `transferencias` table: one row per payment, and each day links to the payment that paid it.
+
+- What two tables give: the `monto` of a day does not change when it is sent, a report has only its own day, and every attempt can keep its own row.
+- Why we kept one: in the spec a dispersion is both things, the sum of a day and what is sent (`estado`, `intentos` and `enviada_en` are its fields). Two tables must be joined again for every answer, and almost always it is one day and one payment.
+- What it costs us: the extra `estado` `absorbida`, and the `monto` of the newest dispersion grows when it takes the older ones. Its own sum is not lost: it is its `monto` minus theirs.
+
 ## Payouts
 
 **A loop every minute, not a job at exactly 01:00.** After 01:00 the next pass sends what is due. A missed 01:00 (a restart, a deploy) or a crash needs nothing special: the next pass does the work. Several instances can run the loop at the same time: every change is a conditional update under the company lock, and the payment key prevents a second payment.
