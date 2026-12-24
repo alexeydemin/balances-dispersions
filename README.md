@@ -4,6 +4,7 @@ A Rust service that keeps the balance of each company from its transactions, and
 
 - [DESIGN.md](DESIGN.md): architecture, data model, flows, producer contract, capacity.
 - [DECISIONS.md](DECISIONS.md): decisions where the spec is not explicit, and why.
+- [DECISIONS_EXTENDED.md](DECISIONS_EXTENDED.md): secondary trade-offs: the more complex options we did not take, and what our choice costs.
 
 ## Run
 
