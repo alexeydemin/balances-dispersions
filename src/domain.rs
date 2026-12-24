@@ -48,6 +48,12 @@ pub fn parse_monto(s: &str) -> Option<i64> {
 /// one is an input error.
 const MAX_MONTO: i64 = 100_000_000_000;
 
+/// Exactly `YYYY-MM-DD`: chrono alone also takes `2026-1-2` and `-5000-01-02` (PostgreSQL has no such date).
+pub fn parse_fecha(s: &str) -> Option<NaiveDate> {
+    let fecha: NaiveDate = s.parse().ok()?;
+    (s.len() == 10 && fecha.to_string() == s).then_some(fecha)
+}
+
 /// Formats centavos as pesos with 2 decimals: `15025` -> `"150.25"`, `-5` -> `"-0.05"`.
 pub fn pesos(centavos: i64) -> String {
     let sign = if centavos < 0 { "-" } else { "" };
@@ -158,6 +164,32 @@ mod tests {
             "١٢",
         ] {
             assert_eq!(parse_monto(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn parse_fecha_takes_only_exact_dates() {
+        assert_eq!(
+            parse_fecha("2026-12-02"),
+            NaiveDate::from_ymd_opt(2026, 12, 2)
+        );
+        assert_eq!(
+            parse_fecha("2028-02-29"),
+            NaiveDate::from_ymd_opt(2028, 2, 29)
+        );
+        for s in [
+            "",
+            "2026-1-2",
+            "2026-02-29",
+            "2026-13-01",
+            "02-12-2026",
+            " 2026-12-02",
+            "2026-12-02 ",
+            "2026-12-02T00:00:00",
+            "-5000-01-02",
+            "+12026-01-02",
+        ] {
+            assert_eq!(parse_fecha(s), None, "{s:?}");
         }
     }
 

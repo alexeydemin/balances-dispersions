@@ -138,7 +138,7 @@ fn txn(item: Item) -> Result<Txn, String> {
         )?,
         fecha_creacion: fecha_creacion(&item.fecha_creacion)
             .ok_or("fecha_creacion must be RFC 3339 with an offset")?,
-        fecha_disponibilidad: fecha(&item.fecha_disponibilidad)
+        fecha_disponibilidad: domain::parse_fecha(&item.fecha_disponibilidad)
             .ok_or("fecha_disponibilidad must be YYYY-MM-DD")?,
     })
 }
@@ -162,12 +162,6 @@ fn fecha_creacion(s: &str) -> Option<DateTime<Utc>> {
             .to_utc()
             .trunc_subsecs(6),
     )
-}
-
-/// Exactly `YYYY-MM-DD`: chrono alone also takes `2026-1-2` and `-5000-01-02` (PostgreSQL has no such date).
-fn fecha(s: &str) -> Option<NaiveDate> {
-    let d: NaiveDate = s.parse().ok()?;
-    (s.len() == 10 && d.to_string() == s).then_some(d)
 }
 
 fn tipo(s: &str) -> Option<Tipo> {
