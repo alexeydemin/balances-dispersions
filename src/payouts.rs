@@ -9,7 +9,7 @@
 use crate::clients::{
     ApiError, BankAccounts, CuentaBancaria, Payments, PayoutEstado, PayoutRequest,
 };
-use crate::domain::{TZ, payout_day, today};
+use crate::domain::{PAYOUT_HOUR, TZ, payout_day, today};
 use chrono::{DateTime, Days, TimeZone, Utc};
 use futures_util::StreamExt;
 use sqlx::{PgConnection, PgPool, types::Json};
@@ -369,7 +369,7 @@ async fn finish(
 /// attempt was before it: at most one new attempt per payout day.
 fn last_payout_time(now: DateTime<Utc>) -> DateTime<Utc> {
     let day = payout_day(now) - Days::new(1);
-    let local = day.and_hms_opt(1, 0, 0).expect("a valid time");
+    let local = day.and_hms_opt(PAYOUT_HOUR, 0, 0).expect("a valid time");
     TZ.from_local_datetime(&local)
         .earliest()
         .expect("01:00 exists in Mexico City")

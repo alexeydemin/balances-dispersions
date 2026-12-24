@@ -8,6 +8,9 @@ use chrono_tz::Tz;
 /// All dates of the system are Mexico City dates. Mexico City has no summer time since 2022.
 pub const TZ: Tz = chrono_tz::America::Mexico_City;
 
+/// Payouts are sent every day after this hour (0 to 23), Mexico City time.
+pub const PAYOUT_HOUR: u32 = 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tipo {
     Cargo,
@@ -84,7 +87,7 @@ pub fn today(now: DateTime<Utc>) -> NaiveDate {
 pub fn payout_day(now: DateTime<Utc>) -> NaiveDate {
     let local = now.with_timezone(&TZ);
     let today = local.date_naive();
-    if local.hour() < 1 {
+    if local.hour() < PAYOUT_HOUR {
         today
     } else {
         today + Days::new(1)
