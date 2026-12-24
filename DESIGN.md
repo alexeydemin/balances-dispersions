@@ -15,20 +15,29 @@ Status: **final**. The decisions where the spec is not explicit, and why: [DECIS
 
 ## 2. Architecture
 
-One stateless Rust service and one PostgreSQL database. No message broker and no cache. The service can run as one or more instances.
+One stateless Rust service and one PostgreSQL database. No message broker and no cache. We run one instance. More instances are also safe, because all state is in PostgreSQL (section 7.3).
 
 ```mermaid
 flowchart LR
-  P[Transaction producer] -- "POST /transactions (sync HTTP)" --> API
-  subgraph SVC [Rust service, one or more instances]
-    API[HTTP API - axum]
-    L[Payout loop, every minute]
+  P["Transaction producer"]
+  R["API users"]
+  subgraph SVC ["Rust service, 1 or more instances"]
+    API["HTTP server (axum)"]
+    L["Payout loop, every minute"]
   end
-  API -- "one DB transaction per request" --> DB[(PostgreSQL)]
-  L -- "freeze, result, money back" --> DB
-  L --> BA[Bank accounts API]
-  L --> PA[Payments API]
+  DB[("PostgreSQL<br/>all state")]
+  BA["Bank accounts API"]
+  PA["Payments API"]
+
+  P -- "POST /transactions<br/>answer after the commit" --> API
+  R -- "GET balance, dispersions,<br/>CSV report" --> API
+  API -- "POST: one commit,<br/>all or nothing<br/>GET: only reads" --> DB
+  L -- "(1) get the bank account" --> BA
+  L -- "(2) take the money<br/>(4) save the result,<br/>or give the money back" --> DB
+  L -- "(3) send the money,<br/>ask for the result" --> PA
 ```
+
+The numbers show the order of one payout. What happens when a step fails: section 5.2.
 
 **Main idea: every change of money is one PostgreSQL transaction that first locks the balance row of the company.**
 
@@ -154,13 +163,19 @@ One loop runs every minute and handles up to 16 companies at the same time. Seve
 ```mermaid
 stateDiagram-v2
   [*] --> proyectada
-  proyectada --> proyectada: not sent in this round, reason in ultimo_error
-  proyectada --> absorbida: taken by a newer due dispersion that is sent
-  proyectada --> enviada: freeze, money taken from balance
-  enviada --> enviada: no final answer yet, ask again next round
-  enviada --> pagada: estado ok
-  enviada --> fallida: GET says error, money back to balance
-  fallida --> enviada: after the next 1 AM, new attempt with a new key
+  proyectada --> absorbida: a newer due<br/>dispersion takes it
+  proyectada --> enviada: freeze, money taken<br/>from the balance
+  enviada --> pagada: the API says ok
+  enviada --> fallida: GET says error,<br/>money back
+  fallida --> enviada: after the next 1 AM,<br/>if the balance has<br/>the money, new key
+  note right of proyectada
+    Waits: no bank account,
+    or the total is not above 0
+  end note
+  note right of enviada
+    Waits: no final answer yet,
+    asks again every minute
+  end note
 ```
 
 Each round:
