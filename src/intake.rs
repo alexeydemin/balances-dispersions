@@ -111,7 +111,9 @@ pub async fn post_transactions(
     State(pool): State<PgPool>,
     body: Bytes,
 ) -> Result<Json<Vec<Resultado>>, Error> {
-    Ok(Json(apply(&pool, &parse(&body)?, Utc::now).await?))
+    let txns = parse(&body)?;
+    let results = apply(&pool, &txns, Utc::now).await?;
+    Ok(Json(results))
 }
 
 /// Checks the whole list before any DB access.
@@ -186,12 +188,12 @@ fn estado(aplicada: bool) -> &'static str {
 }
 
 /// Applies the list in one DB transaction (DESIGN.md 5.1) and answers one result per item, in order.
-/// `now` is read once, after the balance locks: a request that waited for a lock past 01:00 uses the new
+/// `clock` is read once, after the balance locks: a request that waited for a lock past 01:00 uses the new
 /// payout day.
 async fn apply(
     pool: &PgPool,
     txns: &[Txn],
-    now: impl Fn() -> DateTime<Utc>,
+    clock: impl Fn() -> DateTime<Utc>,
 ) -> Result<Vec<Resultado>, Error> {
     let companies: Vec<&str> = txns.iter().map(|t| t.company_id.as_str()).collect();
     let ids: Vec<&str> = txns.iter().map(|t| t.transaction_id.as_str()).collect();
@@ -214,7 +216,7 @@ async fn apply(
     .await?
     .into_iter()
     .collect();
-    let now = now();
+    let now = clock();
     let payout_day = domain::payout_day(now);
 
     let stored: Vec<(Txn, bool)> =
