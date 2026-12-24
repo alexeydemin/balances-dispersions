@@ -85,15 +85,10 @@ pub async fn dispersions(
     Path(company_id): Path<String>,
     query: Result<Query<FechaQuery>, QueryRejection>,
 ) -> Result<Json<Dispersions>, Error> {
-    // Only exact `YYYY-MM-DD`: chrono alone also takes `2026-1-2`.
     let fecha = query
         .ok()
         .and_then(|Query(q)| q.fecha)
-        .and_then(|f| {
-            NaiveDate::parse_from_str(&f, "%Y-%m-%d")
-                .ok()
-                .filter(|d| d.to_string() == f)
-        })
+        .and_then(|fecha| domain::parse_fecha(&fecha))
         .ok_or(Error::FechaInvalida)?;
     let dispersiones: Vec<Dispersion> = sqlx::query_as(
         "SELECT dispersion_id, monto, estado, transacciones, creada_en, enviada_en, resuelta_en,
@@ -345,6 +340,8 @@ mod tests {
             "?fecha=02-12-2026",
             "?fecha=2026-12-02T00:00:00",
             "?fecha=2026-1-2",
+            "?fecha=-5000-01-02",    // PostgreSQL has no such date
+            "?fecha=%2B12026-01-02", // %2B is a plus sign
             "?fecha=2026-12-02&fecha=2026-12-03",
             "?dia=2026-12-02",
         ] {

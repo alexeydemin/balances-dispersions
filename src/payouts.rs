@@ -9,7 +9,7 @@
 use crate::clients::{
     ApiError, BankAccounts, CuentaBancaria, Payments, PayoutEstado, PayoutRequest,
 };
-use crate::domain::{TZ, payout_day, today};
+use crate::domain::{PAYOUT_HOUR, TZ, payout_day, today};
 use chrono::{DateTime, Days, TimeZone, Utc};
 use futures_util::StreamExt;
 use sqlx::{PgConnection, PgPool, types::Json};
@@ -220,7 +220,9 @@ async fn freeze(
         }
     }
 
-    if let Some(((newest, ..), older)) = due.split_last().filter(|_| total > 0) {
+    if total > 0
+        && let Some(((newest, ..), older)) = due.split_last()
+    {
         let older: Vec<String> = older.iter().map(|r| r.0.clone()).collect();
         sqlx::query(
             "UPDATE dispersions SET estado = 'absorbida', absorbida_por = $1
@@ -277,9 +279,10 @@ async fn post(
         }
     };
     // Without a motivo, `finish` writes 'error' when GET confirms the refusal.
-    let motivo = answer
-        .motivo
-        .filter(|_| answer.estado == PayoutEstado::Error);
+    let motivo = match answer.estado {
+        PayoutEstado::Error => answer.motivo,
+        _ => None,
+    };
     // Keep what the answer says about this attempt, also if `check` already resolved it:
     // a payout_id to match the payment, the reason of a refusal. Money and estado stay.
     sqlx::query(
@@ -369,7 +372,7 @@ async fn finish(
 /// attempt was before it: at most one new attempt per payout day.
 fn last_payout_time(now: DateTime<Utc>) -> DateTime<Utc> {
     let day = payout_day(now) - Days::new(1);
-    let local = day.and_hms_opt(1, 0, 0).expect("a valid time");
+    let local = day.and_hms_opt(PAYOUT_HOUR, 0, 0).expect("a valid time");
     TZ.from_local_datetime(&local)
         .earliest()
         .expect("01:00 exists in Mexico City")
@@ -379,6 +382,7 @@ fn last_payout_time(now: DateTime<Utc>) -> DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clients::PayoutAnswer;
     use crate::clients::fake::{FakeBankAccounts, FakePayments, OnPost};
     use chrono::TimeDelta;
 
@@ -702,6 +706,75 @@ mod tests {
         assert_eq!(row(&pool, "d22").await.0, "absorbida");
         assert_eq!(row(&pool, "d24").await, st("pagada", 300, 3, 1));
         assert_eq!(saldo(&pool, "cmp_1").await, 0);
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
+    async fn freeze_takes_nothing_if_the_due_total_is_zero_or_less(pool: PgPool) {
+        // `send` skips such a company, but the total can fall between its query and the lock of `freeze`.
+        sqlx::raw_sql(
+            "INSERT INTO balances (company_id, saldo_total) VALUES ('cmp_1', 1000), ('cmp_2', 1000);
+             INSERT INTO dispersions (dispersion_id, company_id, fecha, monto, transacciones) VALUES
+               ('a22', 'cmp_1', '2026-12-22', -500, 1),
+               ('a23', 'cmp_1', '2026-12-23', 500, 1),
+               ('b22', 'cmp_2', '2026-12-22', -500, 1),
+               ('b23', 'cmp_2', '2026-12-23', 499, 1);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for company in ["cmp_1", "cmp_2"] {
+            let sent = freeze(&pool, &fixed(NIGHT), company, &cuenta(CLABE))
+                .await
+                .unwrap();
+            assert!(sent.is_empty(), "{company}");
+            assert_eq!(saldo(&pool, company).await, 1000, "{company}");
+        }
+        assert_eq!(row(&pool, "a22").await, st("proyectada", -500, 1, 0));
+        assert_eq!(row(&pool, "a23").await, st("proyectada", 500, 1, 0));
+        assert_eq!(row(&pool, "b22").await, st("proyectada", -500, 1, 0));
+        assert_eq!(row(&pool, "b23").await, st("proyectada", 499, 1, 0));
+    }
+
+    /// A payments API that answers every `POST` with this estado and a motivo. `GET` is never final.
+    struct AnswersWithMotivo(PayoutEstado);
+
+    impl Payments for AnswersWithMotivo {
+        async fn post_payout(&self, _: &PayoutRequest) -> Result<PayoutAnswer, ApiError> {
+            Ok(PayoutAnswer {
+                estado: self.0,
+                payout_id: Some("po_1".into()),
+                motivo: Some("motivo".into()),
+            })
+        }
+
+        async fn get_payout(&self, _: &str) -> Result<PayoutEstado, ApiError> {
+            Ok(PayoutEstado::EnProceso)
+        }
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs PostgreSQL: docker compose up -d db, DATABASE_URL, cargo test -- --ignored"]
+    async fn motivo_goes_to_ultimo_error_only_for_a_refused_payout(pool: PgPool) {
+        seed(&pool).await;
+        let at = fixed(NIGHT);
+        let d = freeze(&pool, &at, "cmp_1", &cuenta(CLABE))
+            .await
+            .unwrap()
+            .remove(0);
+        for (answer, ultimo_error, estado) in [
+            (PayoutEstado::EnProceso, None, "enviada"),
+            (PayoutEstado::Ok, None, "pagada"),
+            // A late refusal: the reason is kept, the estado stays.
+            (PayoutEstado::Error, Some("motivo"), "pagada"),
+        ] {
+            post(&pool, &AnswersWithMotivo(answer), &at, &d)
+                .await
+                .unwrap();
+            let got = text(&pool, "d23", "ultimo_error").await;
+            assert_eq!(got.as_deref(), ultimo_error, "{answer:?}");
+            assert_eq!(row(&pool, "d23").await.0, estado, "{answer:?}");
+        }
     }
 
     #[sqlx::test]

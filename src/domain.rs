@@ -8,6 +8,9 @@ use chrono_tz::Tz;
 /// All dates of the system are Mexico City dates. Mexico City has no summer time since 2022.
 pub const TZ: Tz = chrono_tz::America::Mexico_City;
 
+/// Payouts are sent every day after this hour (0 to 23), Mexico City time.
+pub const PAYOUT_HOUR: u32 = 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tipo {
     Cargo,
@@ -48,6 +51,12 @@ pub fn parse_monto(s: &str) -> Option<i64> {
 /// one is an input error.
 const MAX_MONTO: i64 = 100_000_000_000;
 
+/// Exactly `YYYY-MM-DD`: chrono alone also takes `2026-1-2` and `-5000-01-02` (PostgreSQL has no such date).
+pub fn parse_fecha(s: &str) -> Option<NaiveDate> {
+    let fecha: NaiveDate = s.parse().ok()?;
+    (s.len() == 10 && fecha.to_string() == s).then_some(fecha)
+}
+
 /// Formats centavos as pesos with 2 decimals: `15025` -> `"150.25"`, `-5` -> `"-0.05"`.
 pub fn pesos(centavos: i64) -> String {
     let sign = if centavos < 0 { "-" } else { "" };
@@ -59,7 +68,10 @@ pub fn pesos(centavos: i64) -> String {
 /// Returns the signed change of `saldo_total`, or `None` when a devolucion is rejected (saldo_insuficiente).
 /// Cargo and contracargo are always applied; a devolucion only if `saldo_total >= monto`.
 pub fn decide(tipo: Tipo, monto: i64, saldo_total: i64) -> Option<i64> {
-    (tipo != Tipo::Devolucion || saldo_total >= monto).then(|| tipo.signed(monto))
+    match tipo {
+        Tipo::Devolucion if saldo_total < monto => None,
+        _ => Some(tipo.signed(monto)),
+    }
 }
 
 /// The Mexico City date at `now`.
@@ -75,7 +87,7 @@ pub fn today(now: DateTime<Utc>) -> NaiveDate {
 pub fn payout_day(now: DateTime<Utc>) -> NaiveDate {
     let local = now.with_timezone(&TZ);
     let today = local.date_naive();
-    if local.hour() < 1 {
+    if local.hour() < PAYOUT_HOUR {
         today
     } else {
         today + Days::new(1)
@@ -158,6 +170,32 @@ mod tests {
             "١٢",
         ] {
             assert_eq!(parse_monto(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn parse_fecha_takes_only_exact_dates() {
+        assert_eq!(
+            parse_fecha("2026-12-02"),
+            NaiveDate::from_ymd_opt(2026, 12, 2)
+        );
+        assert_eq!(
+            parse_fecha("2028-02-29"),
+            NaiveDate::from_ymd_opt(2028, 2, 29)
+        );
+        for s in [
+            "",
+            "2026-1-2",
+            "2026-02-29",
+            "2026-13-01",
+            "02-12-2026",
+            " 2026-12-02",
+            "2026-12-02 ",
+            "2026-12-02T00:00:00",
+            "-5000-01-02",
+            "+12026-01-02",
+        ] {
+            assert_eq!(parse_fecha(s), None, "{s:?}");
         }
     }
 
