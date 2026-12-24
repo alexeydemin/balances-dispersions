@@ -37,8 +37,8 @@ Decisions where the spec is not explicit, and why. The design itself (architectu
 **Trade-off: one table for the day and its payment, not two.** The other option was a separate `transferencias` table: one row per payment, and each day links to the payment that paid it.
 
 - What two tables give: the `monto` of a day does not change when it is sent, a report has only its own day, and every attempt can keep its own row.
-- Why we kept one: in the spec a dispersion is both things, the sum of a day and what is sent (`estado`, `intentos` and `enviada_en` are its fields). Two tables must be joined again for every answer, and almost always it is one day and one payment.
-- What it costs us: the extra `estado` `absorbida`, and the `monto` of the newest dispersion grows when it takes the older ones. Its own sum is not lost: it is its `monto` minus theirs.
+- Why we kept one: in the spec a dispersion is both things, the sum of a day and what is sent (`estado`, `intentos` and `enviada_en` are its fields). With two tables, the dispersions answer and the report must join them again, and almost always it is one day and one payment.
+- What it costs us: the extra `estado` `absorbida`, and the `monto` of the newest dispersion changes when it takes the older ones (up, or down if one of them is below 0). Its own sum is not lost: it is its `monto` minus theirs.
 
 ## Payouts
 
