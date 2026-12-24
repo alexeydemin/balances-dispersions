@@ -260,13 +260,15 @@ async fn apply(
                 let saldo = saldos
                     .get_mut(&t.company_id)
                     .expect("the balance row is locked");
-                let fecha_dispersion = domain::decide(t.tipo, t.monto, *saldo).map(|delta| {
+                let delta = domain::decide(t.tipo, t.monto, *saldo);
+                let aplicada = delta.is_some();
+                if let Some(delta) = delta {
                     *saldo += delta;
-                    t.fecha_disponibilidad.max(payout_day)
-                });
+                }
+                let fecha_dispersion = aplicada.then_some(t.fecha_disponibilidad.max(payout_day));
                 new.push((t, fecha_dispersion));
-                first.insert(&t.transaction_id, (t, fecha_dispersion.is_some()));
-                fecha_dispersion.is_some()
+                first.insert(&t.transaction_id, (t, aplicada));
+                aplicada
             }
         };
         results.push(Resultado::new(&t.transaction_id, aplicada));
