@@ -65,7 +65,10 @@ pub fn pesos(centavos: i64) -> String {
 /// Returns the signed change of `saldo_total`, or `None` when a devolucion is rejected (saldo_insuficiente).
 /// Cargo and contracargo are always applied; a devolucion only if `saldo_total >= monto`.
 pub fn decide(tipo: Tipo, monto: i64, saldo_total: i64) -> Option<i64> {
-    (tipo != Tipo::Devolucion || saldo_total >= monto).then(|| tipo.signed(monto))
+    match tipo {
+        Tipo::Devolucion if saldo_total < monto => None,
+        _ => Some(tipo.signed(monto)),
+    }
 }
 
 /// The Mexico City date at `now`.
