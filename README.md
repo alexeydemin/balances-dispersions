@@ -170,3 +170,17 @@ Only axum's own answers have another format (plain text or empty): `413` for a b
 | `src/api.rs`, `src/main.rs` | Router and `/health`; start: migrations, payout loop, HTTP server |
 | `src/bin/fake_apis.rs` | Fake APIs for the demo |
 | `migrations/` | Schema. `src/db.rs` tests that its constraints refuse bad rows |
+
+The payout loop, who calls whom in `src/payouts.rs`:
+
+```
+run                       every minute
+├─ send                   which companies have a payout to send
+│  └─ send_company        one company
+│     ├─ bank_account     step 1: get the bank account
+│     ├─ freeze           step 2: take the money from the balance, estado = enviada
+│     └─ post             step 3: POST /payouts; ok → finish
+└─ check                  GET /payouts/{key} for every dispersion with estado = enviada
+   ├─ finish              step 4: ok → pagada; error → fallida, the money goes back
+   └─ post                no_encontrado → send the same request again
+```
