@@ -220,7 +220,9 @@ async fn freeze(
         }
     }
 
-    if let Some(((newest, ..), older)) = due.split_last().filter(|_| total > 0) {
+    if total > 0
+        && let Some(((newest, ..), older)) = due.split_last()
+    {
         let older: Vec<String> = older.iter().map(|r| r.0.clone()).collect();
         sqlx::query(
             "UPDATE dispersions SET estado = 'absorbida', absorbida_por = $1
@@ -277,9 +279,10 @@ async fn post(
         }
     };
     // Without a motivo, `finish` writes 'error' when GET confirms the refusal.
-    let motivo = answer
-        .motivo
-        .filter(|_| answer.estado == PayoutEstado::Error);
+    let motivo = match answer.estado {
+        PayoutEstado::Error => answer.motivo,
+        _ => None,
+    };
     // Keep what the answer says about this attempt, also if `check` already resolved it:
     // a payout_id to match the payment, the reason of a refusal. Money and estado stay.
     sqlx::query(
